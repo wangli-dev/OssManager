@@ -193,6 +193,22 @@ func Unlock(input string) error {
 	return nil
 }
 
+// Lock 立即锁定凭据；仅主密码模式下有效，后台挂载会话文件保留。
+func Lock() error {
+	mu.Lock()
+	defer mu.Unlock()
+	if mode != modePassword {
+		return errors.New("当前没有启用主密码")
+	}
+	if !unlocked {
+		return nil
+	}
+	unlocked = false
+	password = ""
+	clearRclonePassword()
+	return nil
+}
+
 // EnablePassword 启用主密码；调用前必须已解锁。
 func EnablePassword(input string) error {
 	if len(input) < 6 {

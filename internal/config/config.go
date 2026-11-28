@@ -38,6 +38,8 @@ type Settings struct {
 	Notifications bool `json:"notifications"`
 	// TransferRetries 是失败传输的自动重试次数，0 表示不自动重试。
 	TransferRetries int `json:"transferRetries"`
+	// LockTimeout 是启用主密码后的空闲锁定分钟数，0 表示不自动锁定。
+	LockTimeout int `json:"lockTimeout"`
 }
 
 // Connection 是 rclone.conf 中一个连接的公开信息，不含密钥。

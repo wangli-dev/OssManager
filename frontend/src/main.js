@@ -372,13 +372,18 @@ function openMoreMenu(event) {
     { label: '复制全部连接配置（含密钥）', action: copyAllConnectionConfig },
     { separator: true },
     { label: '导入连接…', action: importJson },
+    { label: '从 rclone.conf 导入…', action: importRcloneConfig },
     { label: '导出连接…', action: exportJson },
     { separator: true },
+    { label: '分享记录…', action: openShareHistory },
     { label: '切换主题', action: toggleTheme },
     { label: '快捷键…', action: () => document.getElementById('shortcuts-dialog').showModal() },
     { separator: true },
     ...(state.vault && state.vault.passwordEnabled && !state.vault.unlocked
       ? [{ label: '解锁凭据…', action: async () => { if (await showUnlockDialog()) { await refresh(); } } }]
+      : []),
+    ...(state.vault && state.vault.passwordEnabled && state.vault.unlocked
+      ? [{ label: '锁定凭据', action: lockCredentialsNow }]
       : []),
     { label: '关于…', action: openAbout },
     { label: '设置…', action: openSettings },
@@ -568,6 +573,8 @@ const ICONS = {
   winMax: `<svg ${ICON_ATTR}><rect x="3.8" y="3.8" width="8.4" height="8.4" rx=".8"/></svg>`,
   winRestore: `<svg ${ICON_ATTR}><rect x="5.2" y="3.2" width="7.4" height="7.4" rx=".8"/><path d="M3.4 5.4v7.2h7.2"/></svg>`,
   winClose: `<svg ${ICON_ATTR}><path d="M4.2 4.2l7.6 7.6M11.8 4.2l-7.6 7.6"/></svg>`,
+  pause: `<svg ${ICON_ATTR}><path d="M6 3.5v9M10 3.5v9"/></svg>`,
+  play: `<svg ${ICON_ATTR}><path d="M5.5 3.5l6 4.5-6 4.5z"/></svg>`,
 };
 
 // connLabel 返回连接在界面上显示的名称：优先 description，其次内部段名。
@@ -1019,6 +1026,7 @@ function renderShell() {
           <span id="remote-selected-count"></span>
           <button id="remote-download-selected">下载</button>
           <button id="remote-copy-selected">复制到…</button>
+          <button id="remote-move-selected">移动到…</button>
           <button id="remote-delete-selected" class="danger">删除</button>
           <button id="remote-clear-selection">取消选择</button>
         </div>
@@ -1151,6 +1159,8 @@ function renderShell() {
         <button id="set-master-change">修改主密码…</button>
         <button id="set-master-disable">关闭主密码…</button>
       </div>
+      <label>空闲锁定（分钟，0 表示不自动锁定）</label>
+      <input id="set-lock-timeout" type="number" min="0" max="240" />
       <p class="hint">开启主密码后，打开程序需要输入密码；后台挂载服务会在主界面解锁后恢复。</p>
       <h3>连接与文件</h3>
       <label>连接配置文件</label>
@@ -1407,6 +1417,25 @@ function renderShell() {
       </div>
       <div class="footer"><button id="shortcuts-close" class="primary">关闭</button></div>
     </dialog>
+    <dialog id="share-dialog-list" class="versions">
+      <h2>分享记录<button id="share-history-x" class="dialog-x" title="关闭">${ICONS.close}</button></h2>
+      <div id="share-history-body" class="history-list"></div>
+      <div class="footer">
+        <button id="share-history-clear">清空记录</button>
+        <button id="share-history-close" class="primary">关闭</button>
+      </div>
+    </dialog>
+    <dialog id="conflict-dialog" class="confirm">
+      <h2>目标位置已有同名文件</h2>
+      <p id="conflict-text" class="confirm-text"></p>
+      <p class="hint">选择“重命名”时会自动生成“名称 (1)”形式的新名称。</p>
+      <div class="footer">
+        <button id="conflict-cancel">取消</button>
+        <button id="conflict-skip">跳过</button>
+        <button id="conflict-rename">重命名</button>
+        <button id="conflict-overwrite" class="primary">覆盖</button>
+      </div>
+    </dialog>
     <dialog id="confirm-dialog" class="confirm">
       <h2><span id="confirm-title">确认删除</span><button id="confirm-x" class="dialog-x" title="关闭">${ICONS.close}</button></h2>
       <p id="confirm-text" class="confirm-text"></p>
@@ -1499,6 +1528,10 @@ function renderShell() {
     const source = remoteSelectionSource();
     if (source) openCopyMenu(e.currentTarget, source);
   };
+  document.getElementById('remote-move-selected').onclick = (e) => {
+    const source = remoteSelectionSource();
+    if (source) openCopyPicker(source, currentCopyTarget(), 'move');
+  };
   document.getElementById('remote-delete-selected').onclick = deleteRemoteSelection;
   document.getElementById('remote-clear-selection').onclick = () => { state.multi.clear(); state.selected = null; renderEntries(); };
   document.getElementById('set-master-enable').onclick = enableMasterPassword;
@@ -1525,6 +1558,9 @@ function renderShell() {
   document.getElementById('versions-toggle').onclick = toggleBucketVersioning;
   document.getElementById('versions-refresh').onclick = loadVersions;
   document.getElementById('shortcuts-close').onclick = () => document.getElementById('shortcuts-dialog').close();
+  document.getElementById('share-history-x').onclick = () => document.getElementById('share-dialog-list').close();
+  document.getElementById('share-history-close').onclick = () => document.getElementById('share-dialog-list').close();
+  document.getElementById('share-history-clear').onclick = clearShareHistory;
   bindResizers();
   restorePaneWidths();
   document.getElementById('history-close').onclick = () => document.getElementById('history-dialog').close();
@@ -1580,6 +1616,11 @@ function renderShell() {
   document.getElementById('settings-x').onclick = () => document.getElementById('settings-dialog').close();
   document.getElementById('settings-save').onclick = () => saveSettings(false);
   document.getElementById('settings-save-close').onclick = () => saveSettings(true);
+  document.getElementById('conflict-cancel').onclick = () => finishConflict(null);
+  document.getElementById('conflict-skip').onclick = () => finishConflict('skip');
+  document.getElementById('conflict-rename').onclick = () => finishConflict('rename');
+  document.getElementById('conflict-overwrite').onclick = () => finishConflict('overwrite');
+  document.getElementById('conflict-dialog').addEventListener('cancel', (e) => { e.preventDefault(); finishConflict(null); });
   document.getElementById('confirm-x').onclick = () => finishConfirm(false);
   document.getElementById('confirm-cancel').onclick = () => finishConfirm(false);
   document.getElementById('confirm-ok').onclick = () => finishConfirm(true);
@@ -1629,7 +1670,8 @@ async function boot() {
   if (window.runtime && window.runtime.EventsOn) {
     window.runtime.EventsOn('mounts-changed', () => { refresh(); });
     window.runtime.EventsOn('vault-changed', () => { refreshVaultState(); });
-    window.runtime.EventsOn('vault-unlocked', () => { refreshVaultState(); refresh(); });
+    window.runtime.EventsOn('vault-unlocked', () => { refreshVaultState(); refresh(); resetLockTimer(); });
+    window.runtime.EventsOn('vault-locked', () => { refreshVaultState(); resetLockTimer(); });
     window.runtime.EventsOn('transfer-finished', (task) => {
       const dialog = document.getElementById('history-dialog');
       if (dialog && dialog.open) refreshDownloadList();
@@ -1684,8 +1726,13 @@ async function boot() {
     if (state.settings && state.settings.autoUpdate) {
       setTimeout(() => checkUpdate(true), 6000);
     }
+    resetLockTimer();
   } catch (err) { setStatus('启动失败：' + err, true); }
 }
+
+['pointerdown', 'keydown', 'wheel'].forEach((name) => {
+  document.addEventListener(name, () => resetLockTimer(), { passive: true });
+});
 
 function applyTheme() {
   document.body.classList.toggle('dark', state.settings && state.settings.theme === 'dark');
@@ -2809,6 +2856,7 @@ function renderEntries() {
         items.push({ label: '进入', action: () => openEntry(name, true) });
         items.push({ label: '统计占用…', action: () => showSize(remotePath) });
         items.push({ label: '复制到', children: copyTargetItems(remoteCopySource(name, true)) });
+        items.push({ label: '移动到…', action: () => openCopyPicker(remoteCopySource(name, true), currentCopyTarget(), 'move') });
         if (!state.search.active && !state.path) {
           items.push({ separator: true });
           items.push({ label: '编辑桶策略…', action: () => openPolicy(name) });
@@ -2819,12 +2867,14 @@ function renderEntries() {
         items.push({ label: '预览', action: () => previewEntry(remotePath) });
         items.push({ label: '下载…', action: () => (state.multi.size > 1 && state.multi.has(name) ? downloadSelected() : downloadEntry(name)) });
         items.push({ label: '复制到', children: copyTargetItems(remoteCopySource(name, false)) });
+        items.push({ label: '移动到…', action: () => openCopyPicker(remoteCopySource(name, false), currentCopyTarget(), 'move') });
         items.push({ label: '编辑文本…', action: () => editText(remotePath) });
         items.push({ separator: true });
         items.push({ label: '复制下载链接…', action: () => copyLink(remotePath) });
         items.push({ label: '元数据 / 标签…', action: () => openObjectMeta(remotePath) });
         items.push({ label: '历史版本…', action: () => openVersions(currentBucket(), currentKeyPrefix()) });
         items.push({ label: '对象属性…', action: () => showInfo(remotePath) });
+        items.push({ label: '校验和…', action: () => showObjectHash(remotePath) });
         items.push({ label: '设置过期…', action: () => setExpiry(remotePath) });
       }
       items.push({ separator: true });
@@ -4150,6 +4200,7 @@ async function submitUnlockDialog() {
     await refresh();
     await initLocal();
     startSpeedPoll();
+    resetLockTimer();
     notify('凭据已解锁');
   } catch (err) {
     error.textContent = String(err);
@@ -4196,6 +4247,27 @@ function submitPasswordDialog() {
   if (values.some((item) => !String(item || '').trim())) { error.textContent = '请填写全部字段'; return; }
   if (value.confirm !== undefined && value.password !== value.confirm) { error.textContent = '两次输入的主密码不一致'; return; }
   finishPasswordDialog(value);
+}
+
+// ===== 主密码空闲锁定 =====
+let lockTimer = null;
+
+function resetLockTimer() {
+  if (lockTimer) { clearTimeout(lockTimer); lockTimer = null; }
+  const minutes = Number(state.settings && state.settings.lockTimeout) || 0;
+  if (minutes <= 0) return;
+  if (!state.vault || !state.vault.passwordEnabled || !state.vault.unlocked) return;
+  lockTimer = setTimeout(() => { lockCredentialsNow(); }, minutes * 60 * 1000);
+}
+
+async function lockCredentialsNow() {
+  try {
+    await api().LockCredentials();
+    state.vault = await api().GetVaultStatus();
+    notify('凭据已锁定');
+    resetLockTimer();
+    await showUnlockDialog();
+  } catch (err) { notify('锁定失败：' + err, true); }
 }
 
 async function refreshVaultState() {
@@ -4419,6 +4491,16 @@ function openPreviewInSystemPath(remotePath) {
     .catch((err) => notify('打开失败：' + err, true));
 }
 
+async function showObjectHash(remotePath) {
+  try {
+    const hashes = await api().ObjectHash(remotePath);
+    const keys = Object.keys(hashes || {});
+    if (!keys.length) { notify('该存储或对象没有可用的校验和', true); return; }
+    const text = keys.map((key) => key + '：' + hashes[key]).join(String.fromCharCode(10));
+    showConfirm({ title: '对象校验和', text: remotePath + String.fromCharCode(10, 10) + text, okText: '关闭', okDanger: false });
+  } catch (err) { notify('读取校验和失败：' + err, true); }
+}
+
 async function showInfo(remotePath) {
   try {
     const info = await api().ObjectInfo(remotePath);
@@ -4614,12 +4696,73 @@ async function copyPath(remotePath, absolute) {
   notify('已复制：' + value);
 }
 
+// ===== 分享记录：只保存路径与有效期，复制时重新生成签名链接 =====
+const SHARE_KEY = 'ossmanager.shares';
+
+function loadShareRecords() {
+  try {
+    const list = JSON.parse(localStorage.getItem(SHARE_KEY) || '[]');
+    return Array.isArray(list) ? list.filter((item) => item && item.path) : [];
+  } catch (err) { return []; }
+}
+
+function saveShareRecords(list) {
+  localStorage.setItem(SHARE_KEY, JSON.stringify(list.slice(0, 100)));
+}
+
+function addShareRecord(path, hours) {
+  const list = loadShareRecords();
+  list.unshift({ path, hours, time: Date.now() });
+  saveShareRecords(list);
+}
+
+async function openShareHistory() {
+  const list = loadShareRecords();
+  const body = document.getElementById('share-history-body');
+  if (!list.length) {
+    body.innerHTML = '<div class="empty">还没有分享记录</div>';
+  } else {
+    body.innerHTML = `<table class="history-table">
+      <colgroup><col style="width:360px"><col style="width:90px"><col style="width:150px"><col style="width:80px"></colgroup>
+      <thead><tr><th>对象</th><th>有效期</th><th>生成时间</th><th></th></tr></thead>
+      <tbody>${list.map((item, index) => `<tr class="hrow" data-index="${index}">
+        <td class="hname" title="${esc(item.path)}">${esc(item.path)}</td>
+        <td>${esc(item.hours)} 小时</td>
+        <td class="htime">${esc(new Date(item.time).toLocaleString())}</td>
+        <td class="hops"><button data-share-copy="1" title="复制链接">${ICONS.copy}</button><button data-share-del="1" class="danger-op" title="删除记录">${ICONS.trash}</button></td>
+      </tr>`).join('')}</tbody></table>`;
+    body.querySelectorAll('tr.hrow').forEach((row) => {
+      const item = list[Number(row.dataset.index)];
+      row.querySelector('[data-share-copy]').onclick = async () => {
+        try {
+          const link = await api().PresignWithHours(item.path, item.hours);
+          api().SetClipboard(link);
+          notify('已复制下载链接');
+        } catch (err) { notify('生成链接失败：' + err, true); }
+      };
+      row.querySelector('[data-share-del]').onclick = () => {
+        const next = loadShareRecords().filter((one) => !(one.path === item.path && one.time === item.time));
+        saveShareRecords(next);
+        openShareHistory();
+      };
+    });
+  }
+  const dialog = document.getElementById('share-dialog-list');
+  if (!dialog.open) dialog.showModal();
+}
+
+function clearShareHistory() {
+  localStorage.removeItem(SHARE_KEY);
+  openShareHistory();
+}
+
 async function copyLink(remotePath) {
   const raw = await askInput('下载链接有效期（小时，1-168，默认 168）', '168');
   const hours = Math.min(168, Math.max(1, parseInt(raw, 10) || 168));
   try {
     const link = await api().PresignWithHours(remotePath, hours);
     api().SetClipboard(link);
+    addShareRecord(remotePath, hours);
     notify(`已复制下载链接（${hours} 小时有效）`);
   } catch (err) { notify('生成链接失败：' + err, true); }
 }
@@ -5010,14 +5153,15 @@ function currentCopyTarget() {
 let copyState = null;
 let copySeq = 0;
 
-async function openCopyPicker(source, target) {
-  const targets = copyTargetList(source.kind);
+async function openCopyPicker(source, target, mode = 'copy') {
+  const targets = copyTargetList(source.kind).filter((item) => mode !== 'move' || item.kind === 'remote');
   if (!targets.length) { notify('请先新建一个连接', true); return; }
   let index = targets.findIndex((item) => item.kind === target.kind
     && (item.kind === 'local' || item.name === target.name));
   if (index < 0) index = 0;
-  copyState = { source, targets, target: targets[index], path: '', entries: [] };
-  document.getElementById('copy-title').textContent = `复制 ${source.title || ''} 到`;
+  copyState = { source, targets, target: targets[index], path: '', entries: [], mode };
+  document.getElementById('copy-title').textContent = `${mode === 'move' ? '移动' : '复制'} ${source.title || ''} 到`;
+  document.getElementById('copy-ok').textContent = mode === 'move' ? '移动到此处' : '复制到此处';
   const select = document.getElementById('copy-target-select');
   select.innerHTML = targets.map((item, i) => `<option value="${i}">${esc(targetLabel(item))}</option>`).join('');
   select.value = String(index);
@@ -5133,9 +5277,32 @@ async function createCopyDir() {
 
 async function confirmCopy() {
   if (!copyState) return;
-  const { source, target, path } = copyState;
+  const { source, target, path, mode } = copyState;
   closeCopyDialog();
-  await performCopy(source, target, path);
+  if (mode === 'move') await performMove(source, target, path);
+  else await performCopy(source, target, path);
+}
+
+// performMove 把远程文件或目录批量移动到目标远程目录。
+async function performMove(source, target, path) {
+  if (target.kind !== 'remote') {
+    notify('移动只支持远程目标；移动到本地请使用复制后删除源文件', true);
+    return;
+  }
+  let items = [];
+  if (source.kind === 'remoteMixed' && source.items) items = source.items;
+  else if (source.kind === 'remoteDir') items = source.paths.map((item) => ({ path: item, isDir: true }));
+  else items = source.paths.map((item) => ({ path: item, isDir: false }));
+  if (!items.length) { notify('请先选择要移动的项', true); return; }
+  const remoteDir = target.name + ':' + path;
+  setStatus(`正在移动 ${items.length} 个项目…`);
+  try {
+    const message = await api().MoveMany(items.map((item) => ({ path: item.path, isDir: item.isDir })), remoteDir);
+    await refreshAfterRemoteWrite(remoteDir);
+    if (state.search.active) await runSearch();
+    else await loadEntries();
+    notify(message);
+  } catch (err) { notify('移动失败：' + err, true); }
 }
 
 async function performCopy(source, target, path) {
@@ -5253,9 +5420,20 @@ async function copyRemotePathsToLocal(paths, dir) {
 // uploadPathsTo 把多个本地文件上传到指定页签，并刷新目标。
 async function uploadPathsTo(paths, targetName, remoteDir, label) {
   setStatus(`正在上传 ${paths.length} 个文件 …`);
+  let policy = 'overwrite';
+  try {
+    const conflicts = await api().UploadConflicts(remoteDir, paths);
+    if (conflicts.length) {
+      policy = await askUploadConflict(conflicts);
+      if (!policy) { setStatus('已取消上传'); return; }
+    }
+  } catch (err) {
+    notify('检查同名文件失败：' + err, true);
+    return;
+  }
   let ok = 0, fail = 0, firstError = '';
   for (const path of paths) {
-    try { await api().UploadPath(remoteDir, path); ok++; }
+    try { await api().UploadPathWithPolicy(remoteDir, path, policy); ok++; }
     catch (err) { fail++; if (!firstError) firstError = String(err); }
   }
   if (targetName === state.active) await loadEntries();
@@ -5437,6 +5615,26 @@ async function savePolicy() {
   } catch (err) { notify('保存策略失败：' + err, true); }
 }
 
+// importRcloneConfig 从其他 rclone.conf 复制连接段，默认跳过同名连接。
+async function importRcloneConfig() {
+  const path = await api().PickFile();
+  if (!path) return;
+  const result = await showConfirm({
+    title: '导入 rclone.conf',
+    text: path + String.fromCharCode(10, 10) + '将把文件中的连接合并到当前配置，原有连接不会被删除。',
+    okText: '开始导入',
+    checkboxLabel: '覆盖同名连接',
+    okDanger: false,
+  });
+  if (!result.ok) return;
+  setStatus('正在导入 rclone.conf…');
+  try {
+    const message = await api().ImportRcloneConfig(path, result.checked);
+    await refresh();
+    notify(message);
+  } catch (err) { notify('导入失败：' + err, true); }
+}
+
 function exportJson() {
   const now = new Date();
   const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}`;
@@ -5562,27 +5760,41 @@ async function refreshDownloadList() {
     })),
   ];
   items.sort((left, right) => String(right.time).localeCompare(String(left.time)));
-  // 没有进行中的任务时停止轮询，避免持续重建表格导致选择与焦点抖动。
-  if (!running.length) stopTaskRefresh();
+  // 没有进行中的任务时停止轮询；继续/重试后对话框仍打开时重新启动轮询。
+  if (running.length) {
+    const dialog = document.getElementById('history-dialog');
+    if (dialog && dialog.open && !taskTimer) startTaskRefresh();
+  } else {
+    stopTaskRefresh();
+  }
   const host = document.getElementById('download-list');
   if (!items.length) { host.innerHTML = '<div class="empty">还没有传输记录</div>'; return running.length; }
   const rows = items.map((item, index) => {
     let status = '已完成';
     if (item.status === 'running') status = `${kindLabel(item.kind)}中 ${item.percent}%`;
     else if (item.status === 'canceling') status = '取消中…';
+    else if (item.status === 'paused') status = '已暂停';
     else if (item.status === 'canceled') status = '已取消';
+    else if (item.status === 'interrupted') status = '已中断';
     else if (item.status === 'error') status = '失败';
-    const badgeClass = item.status === 'running' ? '' : item.status === 'error' ? ' error' : item.status === 'canceled' ? ' error' : ' done';
+    const badgeClass = item.status === 'running' || item.status === 'paused' ? '' : item.status === 'error' || item.status === 'interrupted' ? ' error' : item.status === 'canceled' ? ' error' : ' done';
     const bar = item.status === 'running' || item.status === 'canceling'
       ? `<div class="hbar"><div class="hfill" style="width:${item.percent}%"></div></div>`
       : '';
     const detail = [item.speed, item.elapsed].filter(Boolean).join(' · ');
     const error = item.error ? `<div class="herr" title="${esc(item.error)}">${esc(item.error)}</div>` : '';
     const actions = [];
-    if (item.taskId && (item.status === 'running' || item.status === 'canceling')) {
+    if (item.taskId && item.status === 'running') {
+      actions.push(`<button data-pause="${esc(item.taskId)}" title="暂停">${ICONS.pause}</button>`);
       actions.push(`<button data-cancel="${esc(item.taskId)}" title="取消任务">${ICONS.close}</button>`);
     }
-    if (item.taskId && (item.status === 'error' || item.status === 'canceled')) {
+    if (item.taskId && item.status === 'canceling') {
+      actions.push(`<button data-cancel="${esc(item.taskId)}" title="取消任务">${ICONS.close}</button>`);
+    }
+    if (item.taskId && item.status === 'paused') {
+      actions.push(`<button data-resume="${esc(item.taskId)}" title="继续">${ICONS.play}</button>`);
+    }
+    if (item.taskId && (item.status === 'error' || item.status === 'canceled' || item.status === 'interrupted')) {
       actions.push(`<button data-retry="${esc(item.taskId)}" title="重试">${ICONS.refresh}</button>`);
     }
     actions.push(`<button data-open="1" title="在连接中打开并定位">${ICONS.pin}</button>`);
@@ -5607,6 +5819,18 @@ async function refreshDownloadList() {
     const taskId = node.dataset.task;
     const open = node.querySelector('button[data-open]');
     if (open) open.onclick = (e) => { e.stopPropagation(); openTransferInConnection(remote); };
+    const pause = node.querySelector('button[data-pause]');
+    if (pause) pause.onclick = async (e) => {
+      e.stopPropagation();
+      try { await api().PauseTransferTask(taskId); await refreshDownloadList(); }
+      catch (err) { notify('暂停失败：' + err, true); }
+    };
+    const resume = node.querySelector('button[data-resume]');
+    if (resume) resume.onclick = async (e) => {
+      e.stopPropagation();
+      try { await api().ResumeTransferTask(taskId); notify('已继续传输'); await refreshDownloadList(); }
+      catch (err) { notify('继续失败：' + err, true); }
+    };
     const cancel = node.querySelector('button[data-cancel]');
     if (cancel) cancel.onclick = async (e) => {
       e.stopPropagation();
@@ -5625,6 +5849,12 @@ async function refreshDownloadList() {
     node.oncontextmenu = (e) => {
       e.preventDefault();
       const items = [];
+      if (taskId && (node.querySelector('button[data-pause]'))) {
+        items.push({ label: '暂停任务', action: async () => { await api().PauseTransferTask(taskId); await refreshDownloadList(); } });
+      }
+      if (taskId && (node.querySelector('button[data-resume]'))) {
+        items.push({ label: '继续任务', action: async () => { await api().ResumeTransferTask(taskId); await refreshDownloadList(); } });
+      }
       if (taskId && (node.querySelector('button[data-cancel]'))) {
         items.push({ label: '取消任务', danger: true, action: async () => { await api().CancelTransferTask(taskId); await refreshDownloadList(); } });
       }
@@ -5759,6 +5989,7 @@ async function openSettings() {
   document.getElementById('set-auto-update').checked = s.autoUpdate !== false;
   document.getElementById('set-notifications').checked = s.notifications !== false;
   document.getElementById('set-retries').value = s.transferRetries ?? 0;
+  document.getElementById('set-lock-timeout').value = s.lockTimeout ?? 0;
   document.getElementById('set-update-state').textContent = '';
   document.getElementById('settings-dialog').showModal();
   refreshUpdateState();
@@ -5808,15 +6039,37 @@ async function saveSettings(closeAfter = false) {
     autoUpdate: document.getElementById('set-auto-update').checked,
     notifications: document.getElementById('set-notifications').checked,
     transferRetries: Math.min(5, Math.max(0, parseInt(document.getElementById('set-retries').value, 10) || 0)),
+    lockTimeout: Math.min(240, Math.max(0, parseInt(document.getElementById('set-lock-timeout').value, 10) || 0)),
   };
   try {
     await api().SaveSettings(next);
     state.settings = next;
+    resetLockTimer();
     updateAutoSizeButton();
     await refresh();
     if (closeAfter) document.getElementById('settings-dialog').close();
     notify(closeAfter ? '设置已保存并关闭' : '设置已保存');
   } catch (err) { setStatus('保存设置失败：' + err, true); }
+}
+
+// askUploadConflict 在上传前询问同名文件处理策略。
+let conflictResolve = null;
+
+function askUploadConflict(names) {
+  return new Promise((resolve) => {
+    conflictResolve = resolve;
+    const list = names.length <= 6 ? names.join(String.fromCharCode(10)) : `${names.length} 个文件`;
+    document.getElementById('conflict-text').textContent = list;
+    document.getElementById('conflict-dialog').showModal();
+  });
+}
+
+function finishConflict(policy) {
+  const resolve = conflictResolve;
+  conflictResolve = null;
+  const dialog = document.getElementById('conflict-dialog');
+  if (dialog.open) dialog.close();
+  if (resolve) resolve(policy);
 }
 
 // ===== 通用确认框：与主题一致的删除确认，替代系统原生 confirm =====

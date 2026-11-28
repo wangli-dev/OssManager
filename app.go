@@ -38,7 +38,7 @@ import (
 	"OssManager/internal/vault"
 )
 
-const appVersion = "1.5.0"
+const appVersion = "1.5.1"
 
 func logf(format string, args ...interface{}) {
 	_ = os.MkdirAll(config.DataDir(), 0o755)
@@ -88,6 +88,9 @@ func (a *App) startup(ctx context.Context) {
 		}
 	}
 	transfer.SetConcurrency(a.settings.MaxConcurrentTransfers)
+	if err := transfer.LoadState(filepath.Join(config.DataDir(), "transfer-state.json")); err != nil {
+		logf("load transfer state err=%v", err)
+	}
 	a.setupTransferHook()
 	// 日志轮转：调试日志长期运行会累积到十几 MB，启动时超限就改名为 .1。
 	rotateLog(filepath.Join(config.DataDir(), "go.log"), 2<<20)
@@ -253,6 +256,15 @@ func (a *App) UnlockCredentials(masterPassword string) error {
 	}
 	go a.restoreMounts()
 	runtime.EventsEmit(a.ctx, "vault-unlocked")
+	return nil
+}
+
+// LockCredentials 立即锁定界面凭据；后台挂载会话不受影响。
+func (a *App) LockCredentials() error {
+	if err := vault.Lock(); err != nil {
+		return err
+	}
+	runtime.EventsEmit(a.ctx, "vault-locked")
 	return nil
 }
 
@@ -834,6 +846,25 @@ func (a *App) CancelTransferTask(id string) bool {
 	return transfer.CancelTask(id)
 }
 
+// PauseTransferTask 暂停正在运行的任务；下载会保留部分文件，继续时从断点恢复。
+func (a *App) PauseTransferTask(id string) bool {
+	return transfer.PauseTask(id)
+}
+
+// ResumeTransferTask 继续暂停或中断的任务；上传和复制会从头重新执行。
+func (a *App) ResumeTransferTask(id string) error {
+	task, ok := transfer.TaskByID(id)
+	if !ok {
+		return fmt.Errorf("任务不存在")
+	}
+	if task.Status == "running" || task.Status == "canceling" {
+		return fmt.Errorf("任务仍在进行中")
+	}
+	transfer.RemoveTask(id)
+	go a.runTask(task)
+	return nil
+}
+
 // RetryTransferTask 按原任务参数重新发起传输；任务不存在或仍在运行时返回错误。
 func (a *App) RetryTransferTask(id string) error {
 	task, ok := transfer.TaskByID(id)
@@ -843,6 +874,7 @@ func (a *App) RetryTransferTask(id string) error {
 	if task.Status == "running" || task.Status == "canceling" {
 		return fmt.Errorf("任务仍在进行中")
 	}
+	transfer.RemoveTask(id)
 	go a.runTask(task)
 	return nil
 }
@@ -852,7 +884,7 @@ func (a *App) runTask(task transfer.Task) {
 	var err error
 	switch task.Kind {
 	case "download":
-		_, err = transfer.DownloadWithProgress(a.ctx, a.settings.RcloneConfig, task.Source, filepath.Dir(task.Target), a.downloadStreams())
+		err = transfer.DownloadResume(a.ctx, a.settings.RcloneConfig, task.Source, task.Target, a.downloadStreams())
 	case "upload":
 		err = transfer.Upload(a.ctx, a.settings.RcloneConfig, task.Source, task.Target)
 	case "copy":
@@ -975,6 +1007,88 @@ func (a *App) UploadPath(remoteDir, localPath string) error {
 	return err
 }
 
+// UploadConflicts 检查待上传文件或目录在目标目录中是否已存在。
+func (a *App) UploadConflicts(remoteDir string, localPaths []string) ([]string, error) {
+	conflicts := []string{}
+	for _, localPath := range localPaths {
+		info, err := os.Stat(localPath)
+		if err != nil {
+			continue
+		}
+		name := filepath.Base(filepath.Clean(localPath))
+		_ = info
+		exists, err := rclonefs.Exists(a.ctx, a.settings.RcloneConfig, joinRemotePath(remoteDir, name))
+		if err != nil {
+			return nil, err
+		}
+		if exists {
+			conflicts = append(conflicts, name)
+		}
+	}
+	return conflicts, nil
+}
+
+// UploadPathWithPolicy 按同名文件策略上传文件或目录：overwrite、skip、rename。
+func (a *App) UploadPathWithPolicy(remoteDir, localPath, policy string) error {
+	info, err := os.Stat(localPath)
+	if err != nil {
+		return err
+	}
+	name := filepath.Base(filepath.Clean(localPath))
+	target := joinRemotePath(remoteDir, name)
+	exists, err := rclonefs.Exists(a.ctx, a.settings.RcloneConfig, target)
+	if err != nil {
+		return err
+	}
+	if exists {
+		switch policy {
+		case "skip":
+			logf("UploadPath policy=skip exists=%s", target)
+			return nil
+		case "rename":
+			name, err = a.uniqueRemoteName(remoteDir, name, info.IsDir())
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if info.IsDir() {
+		if name != filepath.Base(filepath.Clean(localPath)) {
+			return transfer.UploadFolderNamed(a.ctx, a.settings.RcloneConfig, localPath, remoteDir, name)
+		}
+		return transfer.UploadFolder(a.ctx, a.settings.RcloneConfig, localPath, remoteDir)
+	}
+	if name != filepath.Base(filepath.Clean(localPath)) {
+		return transfer.UploadNamed(a.ctx, a.settings.RcloneConfig, localPath, remoteDir, name)
+	}
+	return transfer.Upload(a.ctx, a.settings.RcloneConfig, localPath, remoteDir)
+}
+
+// uniqueRemoteName 在目标目录中生成不冲突的 "名称 (n).扩展名" 或 "名称 (n)"。
+func (a *App) uniqueRemoteName(remoteDir, name string, isDir bool) (string, error) {
+	ext := ""
+	base := name
+	if !isDir {
+		ext = filepath.Ext(name)
+		base = strings.TrimSuffix(name, ext)
+	}
+	for index := 1; index <= 999; index++ {
+		candidate := fmt.Sprintf("%s (%d)%s", base, index, ext)
+		exists, err := rclonefs.Exists(a.ctx, a.settings.RcloneConfig, joinRemotePath(remoteDir, candidate))
+		if err != nil {
+			return "", err
+		}
+		if !exists {
+			return candidate, nil
+		}
+	}
+	return "", fmt.Errorf("同名文件过多，无法自动重命名")
+}
+
+func joinRemotePath(dir, name string) string {
+	return strings.TrimSuffix(dir, "/") + "/" + name
+}
+
 // DeleteLocal 批量删除本地文件或目录，用于此电脑页签的多选删除。
 func (a *App) DeleteLocal(paths []string) error {
 	if len(paths) == 0 {
@@ -1041,6 +1155,15 @@ func (a *App) ExportBundle(zipPath string) (string, error) {
 		return "", err
 	}
 	return "配置包已导出（连接配置含密钥，请妥善保管）", nil
+}
+
+// ImportRcloneConfig 从其他 rclone.conf 合并连接，返回新增/覆盖/跳过数量。
+func (a *App) ImportRcloneConfig(path string, overwrite bool) (string, error) {
+	created, updated, skipped, err := remote.ImportFile(a.settings.RcloneConfig, path, overwrite)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("导入完成：新增 %d 个，覆盖 %d 个，跳过 %d 个", created, updated, skipped), nil
 }
 
 // ImportBundle 导入配置包：成员写回前备份 .bak，随后立即重载设置与传输并发数。
@@ -1213,6 +1336,46 @@ func (a *App) DeleteMany(items []DeleteItem) (string, error) {
 		message += "；" + strings.Join(problems, "；")
 	}
 	return message, nil
+}
+
+// MoveItem 是批量移动中的一项。
+type MoveItem struct {
+	Path  string `json:"path"`
+	IsDir bool   `json:"isDir"`
+}
+
+// MoveMany 把多个远程文件或目录移动到目标目录，返回成功与失败摘要。
+func (a *App) MoveMany(items []MoveItem, dstDir string) (string, error) {
+	if len(items) == 0 {
+		return "", fmt.Errorf("没有要移动的项")
+	}
+	success, failed := 0, 0
+	var problems []string
+	for _, item := range items {
+		var err error
+		if item.IsDir {
+			_, err = rclonefs.MoveDir(a.ctx, a.settings.RcloneConfig, item.Path, dstDir)
+		} else {
+			name := filepath.Base(item.Path)
+			err = rclonefs.Move(a.ctx, a.settings.RcloneConfig, item.Path, strings.TrimSuffix(dstDir, "/")+"/"+name)
+		}
+		if err != nil {
+			failed++
+			problems = append(problems, filepath.Base(item.Path)+"："+err.Error())
+			continue
+		}
+		success++
+	}
+	message := fmt.Sprintf("移动完成：成功 %d 个，失败 %d 个", success, failed)
+	if len(problems) > 0 {
+		message += "；" + strings.Join(problems, "；")
+	}
+	return message, nil
+}
+
+// ObjectHash 返回对象校验和。
+func (a *App) ObjectHash(remotePath string) (map[string]string, error) {
+	return rclonefs.Hash(a.ctx, a.settings.RcloneConfig, remotePath)
 }
 
 // ObjectInfo 返回对象属性。

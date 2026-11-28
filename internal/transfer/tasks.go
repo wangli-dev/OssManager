@@ -2,6 +2,7 @@ package transfer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -39,6 +40,7 @@ type Task struct {
 	ctx       context.Context
 	cancel    context.CancelFunc
 	canceled  bool
+	paused    bool
 	lastTime  time.Time
 	lastDone  int64
 	startedAt time.Time
@@ -52,7 +54,22 @@ var (
 	taskOrder  []string
 	taskSeq    int64
 	finishHook func(Task)
+	statePath  string
 )
+
+// persistedTask 是传输任务落盘结构，用于程序退出后恢复中断任务。
+type persistedTask struct {
+	ID      string `json:"id"`
+	Kind    string `json:"kind"`
+	Name    string `json:"name"`
+	Source  string `json:"source"`
+	Target  string `json:"target"`
+	Total   int64  `json:"total"`
+	Done    int64  `json:"done"`
+	Status  string `json:"status"`
+	Error   string `json:"error"`
+	Started string `json:"started"`
+}
 
 // SetFinishHook 注册任务结束回调，用于写传输记录和发送系统通知。
 func SetFinishHook(hook func(Task)) {
@@ -114,7 +131,106 @@ func NewTask(ctx context.Context, kind, name, source, target string) *Task {
 		taskOrder = kept
 	}
 	taskMu.Unlock()
+	persistTasks()
 	return task
+}
+
+// SetStatePath 设置传输任务状态文件路径；空路径表示不持久化。
+func SetStatePath(path string) {
+	taskMu.Lock()
+	statePath = path
+	taskMu.Unlock()
+}
+
+// LoadState 读取上次退出时的任务；运行中的任务标记为已中断，便于用户手动重试。
+func LoadState(path string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			SetStatePath(path)
+			return nil
+		}
+		return err
+	}
+	var saved []persistedTask
+	if err := json.Unmarshal(data, &saved); err != nil {
+		SetStatePath(path)
+		return err
+	}
+	taskMu.Lock()
+	statePath = path
+	for _, item := range saved {
+		if _, exists := taskMap[item.ID]; exists || item.Kind == "" || item.Source == "" {
+			continue
+		}
+		if strings.HasPrefix(item.ID, "task-") {
+			var seq int64
+			if _, err := fmt.Sscanf(item.ID, "task-%d", &seq); err == nil && seq > taskSeq {
+				taskSeq = seq
+			}
+		}
+		status := item.Status
+		errText := item.Error
+		if status == "running" || status == "canceling" || status == "" {
+			status = "interrupted"
+			errText = "上次退出时传输中断"
+		}
+		task := &Task{
+			ID:        item.ID,
+			Kind:      item.Kind,
+			Name:      item.Name,
+			Path:      item.Source,
+			Local:     item.Target,
+			Source:    item.Source,
+			Target:    item.Target,
+			Direction: directionOf(item.Kind),
+			Total:     item.Total,
+			Done:      item.Done,
+			Status:    status,
+			Error:     errText,
+			Started:   item.Started,
+			ctx:       context.Background(),
+		}
+		taskMap[task.ID] = task
+		taskOrder = append(taskOrder, task.ID)
+	}
+	taskMu.Unlock()
+	return nil
+}
+
+// persistTasks 把未完成任务写入状态文件；已完成任务由历史记录保存。
+func persistTasks() {
+	taskMu.Lock()
+	path := statePath
+	if path == "" {
+		taskMu.Unlock()
+		return
+	}
+	items := make([]persistedTask, 0, len(taskOrder))
+	for _, id := range taskOrder {
+		task, ok := taskMap[id]
+		if !ok {
+			continue
+		}
+		if task.Status == "done" || task.Status == "canceled" {
+			continue
+		}
+		items = append(items, persistedTask{
+			ID: task.ID, Kind: task.Kind, Name: task.Name,
+			Source: task.Source, Target: task.Target,
+			Total: task.Total, Done: task.Done,
+			Status: task.Status, Error: task.Error, Started: task.Started,
+		})
+	}
+	taskMu.Unlock()
+	data, err := json.MarshalIndent(items, "", "  ")
+	if err != nil {
+		return
+	}
+	tmp := path + ".tmp"
+	if os.WriteFile(tmp, data, 0o600) == nil {
+		_ = os.Rename(tmp, path)
+	}
 }
 
 func directionOf(kind string) string {
@@ -148,6 +264,15 @@ func (t *Task) Context() context.Context {
 func (t *Task) SetTotal(size int64) {
 	taskMu.Lock()
 	t.Total = size
+	taskMu.Unlock()
+}
+
+// SetDone 设置已传输字节，用于断点续传恢复进度。
+func (t *Task) SetDone(size int64) {
+	taskMu.Lock()
+	t.Done = size
+	t.lastDone = size
+	t.lastTime = time.Now()
 	taskMu.Unlock()
 }
 
@@ -216,6 +341,34 @@ func (t *Task) Cancel() {
 	if cancel != nil {
 		cancel()
 	}
+	persistTasks()
+}
+
+// Pause 请求暂停任务并保留已下载的部分文件，稍后可继续。
+func (t *Task) Pause() {
+	taskMu.Lock()
+	if t.Status == "running" {
+		t.paused = true
+		t.Status = "paused"
+	}
+	cancel := t.cancel
+	taskMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	persistTasks()
+}
+
+// PauseTask 按 ID 暂停任务。
+func PauseTask(id string) bool {
+	taskMu.Lock()
+	task, ok := taskMap[id]
+	taskMu.Unlock()
+	if !ok {
+		return false
+	}
+	task.Pause()
+	return true
 }
 
 // Finish 标记任务完成、失败或取消，并触发结束回调。
@@ -230,6 +383,9 @@ func (t *Task) Finish(err error) {
 		if t.Total > 0 {
 			t.Done = t.Total
 		}
+	} else if t.paused {
+		t.Status = "paused"
+		t.Error = ""
 	} else if t.canceled || errors.Is(err, context.Canceled) {
 		t.Status = "canceled"
 		t.Error = "已取消"
@@ -248,6 +404,7 @@ func (t *Task) Finish(err error) {
 	if hook != nil {
 		hook(snapshot)
 	}
+	persistTasks()
 }
 
 // ListTasks 返回全部传输任务的快照，最新的在前。
@@ -301,7 +458,6 @@ func TaskByID(id string) (Task, bool) {
 // ClearFinishedTasks 清除已完成、失败与已取消的任务，保留正在运行的。
 func ClearFinishedTasks() {
 	taskMu.Lock()
-	defer taskMu.Unlock()
 	var kept []string
 	for _, id := range taskOrder {
 		if task, ok := taskMap[id]; ok && (task.Status == "running" || task.Status == "canceling") {
@@ -311,6 +467,26 @@ func ClearFinishedTasks() {
 		delete(taskMap, id)
 	}
 	taskOrder = kept
+	taskMu.Unlock()
+	persistTasks()
+}
+
+// RemoveTask 删除一个任务及其持久化记录，用于重试后清理旧的中断任务。
+func RemoveTask(id string) {
+	taskMu.Lock()
+	if _, ok := taskMap[id]; !ok {
+		taskMu.Unlock()
+		return
+	}
+	delete(taskMap, id)
+	for index, item := range taskOrder {
+		if item == id {
+			taskOrder = append(taskOrder[:index], taskOrder[index+1:]...)
+			break
+		}
+	}
+	taskMu.Unlock()
+	persistTasks()
 }
 
 // multiThreadCutoff 小于该大小的文件不分片：小文件多开连接反而更慢。
@@ -391,7 +567,6 @@ func DownloadTask(task *Task, confPath, remotePath, localDir string, streams int
 	for {
 		if err := task.Context().Err(); err != nil {
 			writer.Close()
-			_ = os.Remove(target)
 			task.Finish(err)
 			return "", err
 		}
@@ -422,6 +597,97 @@ func DownloadTask(task *Task, confPath, remotePath, localDir string, streams int
 	}
 	task.Finish(nil)
 	return target, nil
+}
+
+// DownloadResume 从本地部分文件继续下载；不支持续传时自动退回完整下载。
+func DownloadResume(ctx context.Context, confPath, remotePath, localPath string, streams int) error {
+	task := NewTask(ctx, "download", baseName(remotePath), remotePath, localPath)
+	if err := ensureConfig(confPath); err != nil {
+		task.Finish(err)
+		return err
+	}
+	parent, name := splitRemote(remotePath)
+	if name == "" {
+		err := os.ErrInvalid
+		task.Finish(err)
+		return err
+	}
+	srcFs, err := rclonefs.NewFs(task.Context(), confPath, parent)
+	if err != nil {
+		task.Finish(err)
+		return err
+	}
+	srcObj, err := srcFs.NewObject(task.Context(), name)
+	if err != nil {
+		task.Finish(err)
+		return err
+	}
+	size := srcObj.Size()
+	offset := int64(0)
+	if info, statErr := os.Stat(localPath); statErr == nil && info.Size() > 0 && info.Size() < size {
+		offset = info.Size()
+	}
+	if size > 0 && offset >= size {
+		task.Finish(nil)
+		return nil
+	}
+	if offset <= 0 {
+		_, err := DownloadTask(task, confPath, remotePath, filepath.Dir(localPath), streams)
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(localPath), 0o755); err != nil {
+		task.Finish(err)
+		return err
+	}
+	reader, err := srcObj.Open(task.Context(), &fs.RangeOption{Start: offset, End: size - 1})
+	if err != nil {
+		task.Finish(err)
+		return err
+	}
+	defer reader.Close()
+	writer, err := os.OpenFile(localPath, os.O_WRONLY, 0o644)
+	if err != nil {
+		task.Finish(err)
+		return err
+	}
+	if _, err := writer.Seek(offset, io.SeekStart); err != nil {
+		writer.Close()
+		task.Finish(err)
+		return err
+	}
+	task.SetTotal(size)
+	task.SetDone(offset)
+	buffer := make([]byte, 1<<20)
+	for {
+		if err := task.Context().Err(); err != nil {
+			writer.Close()
+			task.Finish(err)
+			return err
+		}
+		count, readErr := reader.Read(buffer)
+		if count > 0 {
+			if _, writeErr := writer.Write(buffer[:count]); writeErr != nil {
+				writer.Close()
+				task.Finish(writeErr)
+				return writeErr
+			}
+			task.AddBytes(int64(count))
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			writer.Close()
+			task.Finish(readErr)
+			return readErr
+		}
+	}
+	if err := writer.Close(); err != nil {
+		task.Finish(err)
+		return err
+	}
+	task.Finish(nil)
+	return nil
 }
 
 // downloadParallel 把对象按字节区间切给多个 goroutine 并行写入同一文件。

@@ -160,7 +160,35 @@ func UploadTask(task *Task, confPath, localPath, remoteDir string) error {
 	if info, err := os.Stat(localPath); err == nil && !info.IsDir() {
 		task.SetTotal(info.Size())
 	}
-	if err := uploadFile(task, confPath, localPath, remoteDir); err != nil {
+	if err := uploadFile(task, confPath, localPath, remoteDir, filepath.Base(localPath)); err != nil {
+		task.Finish(err)
+		return err
+	}
+	task.Finish(nil)
+	return nil
+}
+
+// UploadNamed 以指定远程文件名上传，用于同名冲突时自动重命名。
+func UploadNamed(ctx context.Context, confPath, localPath, remoteDir, remoteName string) error {
+	task := NewTask(ctx, "upload", remoteName, localPath, remoteDir)
+	return UploadNamedTask(task, confPath, localPath, remoteDir, remoteName)
+}
+
+// UploadNamedTask 在已登记的任务上以指定名称上传。
+func UploadNamedTask(task *Task, confPath, localPath, remoteDir, remoteName string) error {
+	if err := ensureConfig(confPath); err != nil {
+		task.Finish(err)
+		return err
+	}
+	if rclonefs.BucketListRoot(confPath, remoteDir) {
+		err := fmt.Errorf("S3 连接 %s 的根目录是桶列表，不能直接上传文件，请先进入某个桶再上传", rclonefs.RemoteName(remoteDir))
+		task.Finish(err)
+		return err
+	}
+	if info, err := os.Stat(localPath); err == nil && !info.IsDir() {
+		task.SetTotal(info.Size())
+	}
+	if err := uploadFile(task, confPath, localPath, remoteDir, remoteName); err != nil {
 		task.Finish(err)
 		return err
 	}
@@ -169,7 +197,7 @@ func UploadTask(task *Task, confPath, localPath, remoteDir string) error {
 }
 
 // uploadFile 是上传的实际执行部分，不负责结束任务，便于目录上传复用同一任务。
-func uploadFile(task *Task, confPath, localPath, remoteDir string) error {
+func uploadFile(task *Task, confPath, localPath, remoteDir, remoteName string) error {
 	srcFs, err := fs.NewFs(task.Context(), filepath.Dir(localPath))
 	if err != nil {
 		return err
@@ -185,7 +213,7 @@ func uploadFile(task *Task, confPath, localPath, remoteDir string) error {
 	activeUploads.Add(1)
 	defer activeUploads.Add(-1)
 	wrapped := taskObject{Object: srcObj, task: task, counter: &upBytes}
-	_, err = operations.Copy(task.Context(), dstFs, nil, filepath.Base(localPath), wrapped)
+	_, err = operations.Copy(task.Context(), dstFs, nil, remoteName, wrapped)
 	return err
 }
 
@@ -203,6 +231,17 @@ func UploadFolder(ctx context.Context, confPath, localDir, remoteRoot string) er
 
 // UploadFolderTask 在已登记的任务上递归上传本地目录。
 func UploadFolderTask(task *Task, confPath, localDir, remoteRoot string) error {
+	return uploadFolderTask(task, confPath, localDir, remoteRoot, FolderTarget(remoteRoot, localDir))
+}
+
+// UploadFolderNamed 以指定远程目录名上传本地目录，用于目录同名冲突时重命名。
+func UploadFolderNamed(ctx context.Context, confPath, localDir, remoteRoot, folderName string) error {
+	task := NewTask(ctx, "uploadDir", folderName, localDir, remoteRoot)
+	root := strings.TrimSuffix(remoteRoot, "/") + "/" + folderName
+	return uploadFolderTask(task, confPath, localDir, remoteRoot, root)
+}
+
+func uploadFolderTask(task *Task, confPath, localDir, remoteRoot, root string) error {
 	if err := ensureConfig(confPath); err != nil {
 		task.Finish(err)
 		return err
@@ -212,7 +251,6 @@ func UploadFolderTask(task *Task, confPath, localDir, remoteRoot string) error {
 		task.Finish(err)
 		return err
 	}
-	root := FolderTarget(remoteRoot, localDir)
 	// 先统计本地目录总大小，让传输中心显示可用的进度。
 	var total int64
 	_ = filepath.WalkDir(localDir, func(path string, entry iofs.DirEntry, err error) error {
@@ -243,7 +281,7 @@ func UploadFolderTask(task *Task, confPath, localDir, remoteRoot string) error {
 		if sub != "." && sub != "" {
 			target = strings.TrimSuffix(root, "/") + "/" + sub
 		}
-		return uploadFile(task, confPath, path, target)
+		return uploadFile(task, confPath, path, target, filepath.Base(path))
 	})
 	task.Finish(err)
 	return err

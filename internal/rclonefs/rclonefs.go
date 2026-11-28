@@ -22,6 +22,7 @@ import (
 	"github.com/rclone/rclone/fs/config/configfile"
 	hashpkg "github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
+	rsync "github.com/rclone/rclone/fs/sync"
 	rwalk "github.com/rclone/rclone/fs/walk"
 )
 
@@ -235,6 +236,35 @@ func objectOf(ctx context.Context, confPath, remotePath string) (fs.Fs, fs.Objec
 	return f, obj, nil
 }
 
+// Exists 判断远程路径是否存在；用于上传前的同名冲突检查。
+func Exists(ctx context.Context, confPath, remotePath string) (bool, error) {
+	if err := ensureConfig(confPath); err != nil {
+		return false, err
+	}
+	parent, name := splitPath(remotePath)
+	if name == "" {
+		// 连接根目录或桶列表根始终视为存在。
+		return true, nil
+	}
+	f, err := NewFs(ctx, confPath, parent)
+	if err != nil {
+		return false, err
+	}
+	entries, err := f.List(ctx, "")
+	if err != nil {
+		if err == fs.ErrorDirNotFound {
+			return false, nil
+		}
+		return false, err
+	}
+	for _, entry := range entries {
+		if entry.Remote() == name {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // Mkdir 新建远程目录。
 func Mkdir(ctx context.Context, confPath, remoteDir string) error {
 	if err := ensureConfig(confPath); err != nil {
@@ -263,6 +293,36 @@ func Move(ctx context.Context, confPath, oldPath, newPath string) error {
 	}
 	_, err = operations.Move(ctx, dstFs, nil, name, src)
 	return err
+}
+
+// MoveDir 把远程目录整体移动到另一个目录下，保留目录名。
+func MoveDir(ctx context.Context, confPath, srcDir, dstRoot string) (string, error) {
+	if err := ensureConfig(confPath); err != nil {
+		return "", err
+	}
+	source := strings.TrimRight(strings.TrimSpace(srcDir), "/")
+	name := source
+	if index := strings.LastIndex(source, "/"); index >= 0 {
+		name = source[index+1:]
+	} else if index := strings.Index(source, ":"); index >= 0 {
+		name = source[index+1:]
+	}
+	if strings.TrimSpace(name) == "" {
+		return "", fmt.Errorf("请选择要移动的目录")
+	}
+	target := strings.TrimSuffix(strings.TrimSpace(dstRoot), "/") + "/" + name
+	srcFs, err := NewFs(ctx, confPath, source)
+	if err != nil {
+		return "", err
+	}
+	dstFs, err := NewFs(ctx, confPath, target)
+	if err != nil {
+		return "", err
+	}
+	if err := rsync.MoveDir(ctx, dstFs, srcFs, true, true); err != nil {
+		return "", err
+	}
+	return target, nil
 }
 
 // Delete 删除远程文件或目录（目录会递归删除）。
@@ -295,6 +355,30 @@ func Size(ctx context.Context, confPath, remotePath string) (int64, int64, error
 	}
 	objects, size, _, err := operations.Count(ctx, f)
 	return objects, size, err
+}
+
+// Hash 返回对象支持的校验和，供完整性核对。
+func Hash(ctx context.Context, confPath, remotePath string) (map[string]string, error) {
+	if err := ensureConfig(confPath); err != nil {
+		return nil, err
+	}
+	_, obj, err := objectOf(ctx, confPath, remotePath)
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]string{}
+	hashes := obj.Fs().Hashes()
+	for _, hashType := range hashes.Array() {
+		if hashType == hashpkg.None {
+			continue
+		}
+		value, err := obj.Hash(ctx, hashType)
+		if err != nil || value == "" {
+			continue
+		}
+		result[strings.ToUpper(fmt.Sprintf("%v", hashType))] = strings.ToUpper(value)
+	}
+	return result, nil
 }
 
 // ObjectInfo 返回对象的基本属性，供属性面板展示。
