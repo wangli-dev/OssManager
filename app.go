@@ -28,14 +28,17 @@ import (
 	"OssManager/internal/filemanager"
 	"OssManager/internal/local"
 	"OssManager/internal/mount"
+	"OssManager/internal/notify"
 	"OssManager/internal/policy"
 	"OssManager/internal/rclonefs"
 	"OssManager/internal/remote"
+	"OssManager/internal/s3ops"
 	"OssManager/internal/shelldrag"
 	"OssManager/internal/transfer"
+	"OssManager/internal/vault"
 )
 
-const appVersion = "1.4.5"
+const appVersion = "1.5.0"
 
 func logf(format string, args ...interface{}) {
 	_ = os.MkdirAll(config.DataDir(), 0o755)
@@ -61,18 +64,31 @@ func rotateLog(path string, limit int64) {
 type App struct {
 	ctx      context.Context
 	settings config.Settings
+
+	retryMu    sync.Mutex
+	retryCount map[string]int
 }
 
 // NewApp 创建应用实例。
 func NewApp() *App {
-	return &App{}
+	return &App{retryCount: map[string]int{}}
 }
 
 // startup 由 Wails 在启动时调用。
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	a.settings = config.LoadSettings()
+	// 凭据默认加密保存；未启用主密码时由 DPAPI 自动解锁。
+	if err := vault.Init(config.DataDir()); err != nil {
+		logf("vault init err=%v", err)
+	}
+	if vault.Unlocked() {
+		if err := vault.EnsureConfigEncrypted(a.settings.RcloneConfig); err != nil {
+			logf("vault encrypt config err=%v", err)
+		}
+	}
 	transfer.SetConcurrency(a.settings.MaxConcurrentTransfers)
+	a.setupTransferHook()
 	// 日志轮转：调试日志长期运行会累积到十几 MB，启动时超限就改名为 .1。
 	rotateLog(filepath.Join(config.DataDir(), "go.log"), 2<<20)
 	rotateLog(filepath.Join(config.DataDir(), "rclone-lib.log"), 5<<20)
@@ -90,6 +106,36 @@ func (a *App) startup(ctx context.Context) {
 
 func (a *App) mountOptions(remote string) mount.Options {
 	return mountOptionsFor(a.settings, remote)
+}
+
+// setupTransferHook 在任务结束时写入传输记录、发送系统通知并触发自动重试。
+func (a *App) setupTransferHook() {
+	transfer.SetFinishHook(func(task transfer.Task) {
+		if task.Status == "done" {
+			download.AddTask(task.Kind, task.Source, task.Target, task.Total, task.Status, "")
+			key := task.Kind + "|" + task.Source + "|" + task.Target
+			a.retryMu.Lock()
+			delete(a.retryCount, key)
+			a.retryMu.Unlock()
+		}
+		if a.ctx != nil {
+			runtime.EventsEmit(a.ctx, "transfer-finished", task)
+		}
+		if a.settings.Notifications {
+			switch task.Status {
+			case "error":
+				notify.Show("传输失败", task.Name+"\n"+task.Error)
+			case "done":
+				// 极短任务不弹通知，避免批量小文件刷屏。
+				if task.Elapsed > 1500 {
+					notify.Show("传输完成", task.Name+"\n"+task.Kind)
+				}
+			}
+		}
+		if task.Status == "error" && a.settings.TransferRetries > 0 {
+			a.maybeAutoRetry(task)
+		}
+	})
 }
 
 // mountOptionsFor 根据设置生成挂载参数，主程序与后台挂载进程共用。
@@ -189,6 +235,59 @@ func (a *App) GetSettings() config.Settings {
 	return a.settings
 }
 
+// GetVaultStatus 返回凭据加密与解锁状态，界面据此决定是否弹出主密码输入框。
+func (a *App) GetVaultStatus() vault.Status {
+	return vault.CurrentStatus()
+}
+
+// UnlockCredentials 使用主密码解锁连接配置，并交给后台挂载进程。
+func (a *App) UnlockCredentials(masterPassword string) error {
+	if err := vault.Unlock(masterPassword); err != nil {
+		return err
+	}
+	if err := vault.EnsureConfigEncrypted(a.settings.RcloneConfig); err != nil {
+		return err
+	}
+	if err := vault.SaveSession(); err != nil {
+		logf("vault save session err=%v", err)
+	}
+	go a.restoreMounts()
+	runtime.EventsEmit(a.ctx, "vault-unlocked")
+	return nil
+}
+
+// EnableMasterPassword 开启主密码保护；默认关闭，调用方需再次输入确认。
+func (a *App) EnableMasterPassword(masterPassword string) error {
+	if err := vault.EnablePassword(masterPassword); err != nil {
+		return err
+	}
+	runtime.EventsEmit(a.ctx, "vault-changed")
+	return nil
+}
+
+// DisableMasterPassword 关闭主密码保护，需要当前主密码确认。
+func (a *App) DisableMasterPassword(masterPassword string) error {
+	if err := vault.DisablePassword(masterPassword); err != nil {
+		return err
+	}
+	runtime.EventsEmit(a.ctx, "vault-changed")
+	return nil
+}
+
+// ChangeMasterPassword 修改主密码，需要旧密码与新密码。
+func (a *App) ChangeMasterPassword(oldPassword, newPassword string) error {
+	if err := vault.ChangePassword(oldPassword, newPassword); err != nil {
+		return err
+	}
+	runtime.EventsEmit(a.ctx, "vault-changed")
+	return nil
+}
+
+// shutdown 在退出时清理会话文件，避免主密码解锁状态被后台进程长期沿用。
+func (a *App) shutdown(ctx context.Context) {
+	vault.ClearSession()
+}
+
 // SaveSettings 保存设置并立即生效。
 func (a *App) SaveSettings(value config.Settings) error {
 	if err := config.SaveSettings(value); err != nil {
@@ -197,6 +296,11 @@ func (a *App) SaveSettings(value config.Settings) error {
 	a.settings = value
 	transfer.SetConcurrency(value.MaxConcurrentTransfers)
 	syncAutoStart(value.AutoStart)
+	if vault.Unlocked() {
+		if err := vault.EnsureConfigEncrypted(value.RcloneConfig); err != nil {
+			logf("save settings encrypt config err=%v", err)
+		}
+	}
 	return nil
 }
 
@@ -212,7 +316,7 @@ func (a *App) ListConnections() ([]config.Connection, error) {
 // ConnectionConfigText 返回连接配置文本；name 为空时返回整个配置文件。
 // includeSecrets 为 false 时对密钥/密码做掩码；为 true 时原样返回（用于复制含密钥配置）。
 func (a *App) ConnectionConfigText(name string, includeSecrets bool) (string, error) {
-	data, err := os.ReadFile(a.settings.RcloneConfig)
+	data, err := vault.ReadFile(a.settings.RcloneConfig)
 	if err != nil {
 		return "", err
 	}
@@ -266,16 +370,26 @@ func maskConfigSecrets(text string) string {
 	return strings.TrimRight(builder.String(), "\n")
 }
 
-// GetConnection 返回编辑所需的连接字段；密钥不回传，留空表示不修改。
+// GetConnection 返回编辑与查看所需的连接字段；解锁后密钥以明文返回。
 func (a *App) GetConnection(name string) (remote.Definition, error) {
+	if !vault.Unlocked() {
+		return remote.Definition{}, vault.ErrLocked
+	}
 	options := config.RemoteOptions(a.settings.RcloneConfig, name)
 	def := remote.Definition{
-		Name:        name,
-		DisplayName: options["description"],
-		Endpoint:    firstOption(options, "endpoint", "url", "host"),
-		Region:      options["region"],
-		Account:     firstOption(options, "access_key_id", "user"),
-		Secret:      firstOption(options, "secret_access_key", "pass"),
+		Name:         name,
+		DisplayName:  options["description"],
+		Endpoint:     firstOption(options, "endpoint", "url", "auth", "host"),
+		Region:       options["region"],
+		Account:      firstOption(options, "access_key_id", "user", "account"),
+		Secret:       firstOption(options, "secret_access_key", "pass", "key"),
+		Provider:     options["provider"],
+		KeyFile:      options["key_file"],
+		KeyUseAgent:  options["key_use_agent"] == "true",
+		UseTLS:       options["tls"] == "true" || options["explicit_tls"] == "true",
+		PathStyle:    options["force_path_style"] == "true",
+		SessionToken: options["session_token"],
+		Tenant:       options["tenant"],
 	}
 	kind := options["type"]
 	provider := options["provider"]
@@ -304,6 +418,11 @@ func firstOption(values map[string]string, keys ...string) string {
 // List 列出 remote:path 下的对象。
 func (a *App) List(remote string) ([]rclonefs.Entry, error) {
 	return rclonefs.List(a.ctx, a.settings.RcloneConfig, remote)
+}
+
+// Search 在当前目录递归搜索对象，供大目录快速定位。
+func (a *App) Search(remote string, options rclonefs.SearchOptions) ([]rclonefs.SearchEntry, error) {
+	return rclonefs.Search(a.ctx, a.settings.RcloneConfig, remote, options)
 }
 
 // Mount 把连接挂载到盘符，实际挂载由后台挂载进程完成；
@@ -431,6 +550,11 @@ func (a *App) ListMounts() map[string]string {
 type MountInfo struct {
 	Drive  string `json:"drive"`
 	Volume string `json:"volume"`
+}
+
+// GetMountStatus 返回后台挂载进程记录的挂载状态与失败原因。
+func (a *App) GetMountStatus() []mount.Status {
+	return mount.ReadStatus()
 }
 
 // GetMountInfo 返回连接当前的挂载盘符与卷标；未挂载时返回空值。
@@ -668,16 +792,7 @@ func (a *App) downloadStreams() int {
 
 // Download 下载远程对象到本地目录，并登记实时进度。
 func (a *App) Download(remotePath, localDir string) (string, error) {
-	local, err := transfer.DownloadWithProgress(a.ctx, a.settings.RcloneConfig, remotePath, localDir, a.downloadStreams())
-	if err != nil {
-		return "", err
-	}
-	size := int64(0)
-	if info, statErr := os.Stat(local); statErr == nil {
-		size = info.Size()
-	}
-	download.Add(remotePath, local, size)
-	return local, nil
+	return transfer.DownloadWithProgress(a.ctx, a.settings.RcloneConfig, remotePath, localDir, a.downloadStreams())
 }
 
 // RemoveDownload 删除一条下载记录；deleteFile 为真时同时删除本地文件或目录。
@@ -704,14 +819,75 @@ func (a *App) CopyRemoteDir(srcDir, dstDir string) (string, error) {
 	return transfer.CopyRemoteDir(a.ctx, a.settings.RcloneConfig, srcDir, dstDir)
 }
 
-// DownloadTasks 返回正在下载与最近完成的下载任务。
+// DownloadTasks 返回正在传输与最近完成的传输任务。
 func (a *App) DownloadTasks() []transfer.Task {
 	return transfer.ListTasks()
 }
 
-// ClearDownloadTasks 清除已完成与失败的下载任务。
+// ClearDownloadTasks 清除已完成、失败与已取消的传输任务。
 func (a *App) ClearDownloadTasks() {
 	transfer.ClearFinishedTasks()
+}
+
+// CancelTransferTask 取消正在运行的传输任务。
+func (a *App) CancelTransferTask(id string) bool {
+	return transfer.CancelTask(id)
+}
+
+// RetryTransferTask 按原任务参数重新发起传输；任务不存在或仍在运行时返回错误。
+func (a *App) RetryTransferTask(id string) error {
+	task, ok := transfer.TaskByID(id)
+	if !ok {
+		return fmt.Errorf("任务不存在")
+	}
+	if task.Status == "running" || task.Status == "canceling" {
+		return fmt.Errorf("任务仍在进行中")
+	}
+	go a.runTask(task)
+	return nil
+}
+
+// runTask 按任务类型重新执行一次传输，供手动重试与自动重试共用。
+func (a *App) runTask(task transfer.Task) {
+	var err error
+	switch task.Kind {
+	case "download":
+		_, err = transfer.DownloadWithProgress(a.ctx, a.settings.RcloneConfig, task.Source, filepath.Dir(task.Target), a.downloadStreams())
+	case "upload":
+		err = transfer.Upload(a.ctx, a.settings.RcloneConfig, task.Source, task.Target)
+	case "copy":
+		_, err = transfer.CopyRemote(a.ctx, a.settings.RcloneConfig, task.Source, task.Target)
+	case "downloadDir":
+		err = transfer.DownloadFolder(a.ctx, a.settings.RcloneConfig, task.Source, task.Target)
+	case "uploadDir":
+		err = transfer.UploadFolder(a.ctx, a.settings.RcloneConfig, task.Source, task.Target)
+	case "copyDir":
+		_, err = transfer.CopyRemoteDir(a.ctx, a.settings.RcloneConfig, task.Source, task.Target)
+	default:
+		err = fmt.Errorf("不支持重试的任务类型：%s", task.Kind)
+	}
+	if err != nil {
+		logf("retry transfer %s err=%v", task.ID, err)
+	}
+}
+
+// maybeAutoRetry 在失败后按设置延迟重试，超过次数后停止，避免无限循环。
+func (a *App) maybeAutoRetry(task transfer.Task) {
+	key := task.Kind + "|" + task.Source + "|" + task.Target
+	a.retryMu.Lock()
+	a.retryCount[key]++
+	count := a.retryCount[key]
+	a.retryMu.Unlock()
+	if count > a.settings.TransferRetries {
+		return
+	}
+	go func() {
+		time.Sleep(2 * time.Second)
+		if a.ctx == nil || a.ctx.Err() != nil {
+			return
+		}
+		a.runTask(task)
+	}()
 }
 
 // DragOutFiles 把远程文件下载到缓存后发起系统拖拽：用户按住鼠标拖到资源管理器即落盘复制。
@@ -844,12 +1020,22 @@ func (a *App) ExportConnections(path string, includeSecrets, includeSettings boo
 
 // ExportBundle 把设置、连接配置与挂载记录打包为 zip 配置包，用于换机迁移。
 func (a *App) ExportBundle(zipPath string) (string, error) {
+	// 配置包内使用解密后的配置，换机导入后由新机器重新加密保存。
+	data, err := vault.ReadFile(a.settings.RcloneConfig)
+	if err != nil {
+		return "", err
+	}
+	tempConfig := filepath.Join(config.DataDir(), "export-config.tmp")
+	if err := os.WriteFile(tempConfig, data, 0o600); err != nil {
+		return "", err
+	}
+	defer os.Remove(tempConfig)
 	entries := []bundle.Entry{
 		{Name: "settings.json", Path: config.SettingsPath()},
-		{Name: "ossManage.conf", Path: a.settings.RcloneConfig},
+		{Name: "ossManage.conf", Path: tempConfig},
 		{Name: "mounts.txt", Path: config.MountRecordPath()},
 	}
-	err := bundle.Export(zipPath, entries)
+	err = bundle.Export(zipPath, entries)
 	logf("ExportBundle path=%s err=%v", zipPath, err)
 	if err != nil {
 		return "", err
@@ -859,6 +1045,9 @@ func (a *App) ExportBundle(zipPath string) (string, error) {
 
 // ImportBundle 导入配置包：成员写回前备份 .bak，随后立即重载设置与传输并发数。
 func (a *App) ImportBundle(zipPath string) (string, error) {
+	if !vault.Unlocked() {
+		return "", vault.ErrLocked
+	}
 	entries := []bundle.Entry{
 		{Name: "settings.json", Path: config.SettingsPath()},
 		{Name: "ossManage.conf", Path: a.settings.RcloneConfig},
@@ -870,6 +1059,12 @@ func (a *App) ImportBundle(zipPath string) (string, error) {
 	logf("ImportBundle path=%s err=%v", zipPath, err)
 	if err != nil {
 		return "", err
+	}
+	// 配置包内是明文，写回后立即按本机凭据重新加密。
+	if data, readErr := os.ReadFile(a.settings.RcloneConfig); readErr == nil {
+		if err := vault.WriteFileAtomic(a.settings.RcloneConfig, data); err != nil {
+			return "", err
+		}
 	}
 	value := config.LoadSettings()
 	a.settings = value
@@ -992,9 +1187,104 @@ func (a *App) Delete(remotePath string, isDir bool) error {
 	return rclonefs.Delete(a.ctx, a.settings.RcloneConfig, remotePath, isDir)
 }
 
+// DeleteItem 是批量删除中的一项。
+type DeleteItem struct {
+	Path  string `json:"path"`
+	IsDir bool   `json:"isDir"`
+}
+
+// DeleteMany 批量删除远程对象，返回成功与失败摘要。
+func (a *App) DeleteMany(items []DeleteItem) (string, error) {
+	if len(items) == 0 {
+		return "", fmt.Errorf("没有要删除的项")
+	}
+	success, failed := 0, 0
+	var problems []string
+	for _, item := range items {
+		if err := rclonefs.Delete(a.ctx, a.settings.RcloneConfig, item.Path, item.IsDir); err != nil {
+			failed++
+			problems = append(problems, filepath.Base(item.Path)+"："+err.Error())
+			continue
+		}
+		success++
+	}
+	message := fmt.Sprintf("删除完成：成功 %d 个，失败 %d 个", success, failed)
+	if len(problems) > 0 {
+		message += "；" + strings.Join(problems, "；")
+	}
+	return message, nil
+}
+
 // ObjectInfo 返回对象属性。
 func (a *App) ObjectInfo(remotePath string) (map[string]string, error) {
 	return rclonefs.ObjectInfo(a.ctx, a.settings.RcloneConfig, remotePath)
+}
+
+// splitS3Path 把 连接:桶/对象 拆成 S3 操作需要的三段。
+func splitS3Path(remotePath string) (string, string, string, error) {
+	colon := strings.Index(remotePath, ":")
+	if colon <= 0 {
+		return "", "", "", fmt.Errorf("路径格式应为 连接:桶/对象")
+	}
+	remoteName := remotePath[:colon]
+	rest := strings.TrimPrefix(remotePath[colon+1:], "/")
+	slash := strings.Index(rest, "/")
+	if slash <= 0 || slash == len(rest)-1 {
+		return "", "", "", fmt.Errorf("请选择桶内的文件")
+	}
+	return remoteName, rest[:slash], rest[slash+1:], nil
+}
+
+// GetObjectMeta 读取 S3 对象的元数据、标签、存储类与版本号。
+func (a *App) GetObjectMeta(remotePath string) (s3ops.ObjectMeta, error) {
+	remoteName, bucket, key, err := splitS3Path(remotePath)
+	if err != nil {
+		return s3ops.ObjectMeta{}, err
+	}
+	return s3ops.GetObjectMeta(a.ctx, a.settings.RcloneConfig, remoteName, bucket, key)
+}
+
+// PutObjectMeta 更新 S3 对象的元数据、HTTP 头、标签与存储类。
+func (a *App) PutObjectMeta(remotePath string, meta s3ops.ObjectMeta) error {
+	remoteName, bucket, key, err := splitS3Path(remotePath)
+	if err != nil {
+		return err
+	}
+	return s3ops.PutObjectMeta(a.ctx, a.settings.RcloneConfig, remoteName, bucket, key, meta)
+}
+
+// RestoreObject 为 Glacier/Deep Archive 对象发起恢复。
+func (a *App) RestoreObject(remotePath string, days int) error {
+	remoteName, bucket, key, err := splitS3Path(remotePath)
+	if err != nil {
+		return err
+	}
+	return s3ops.RestoreObject(a.ctx, a.settings.RcloneConfig, remoteName, bucket, key, days)
+}
+
+// ListVersions 返回桶内指定前缀的对象版本。
+func (a *App) ListVersions(remoteName, bucket, prefix string) ([]s3ops.ObjectVersion, error) {
+	return s3ops.ListVersions(a.ctx, a.settings.RcloneConfig, remoteName, bucket, prefix, 500)
+}
+
+// RestoreVersion 把历史版本恢复为新的当前版本。
+func (a *App) RestoreVersion(remoteName, bucket, key, versionID string) error {
+	return s3ops.RestoreVersion(a.ctx, a.settings.RcloneConfig, remoteName, bucket, key, versionID)
+}
+
+// DeleteVersion 删除指定历史版本。
+func (a *App) DeleteVersion(remoteName, bucket, key, versionID string) error {
+	return s3ops.DeleteVersion(a.ctx, a.settings.RcloneConfig, remoteName, bucket, key, versionID)
+}
+
+// GetBucketVersioning 返回桶版本控制状态。
+func (a *App) GetBucketVersioning(remoteName, bucket string) (string, error) {
+	return s3ops.GetBucketVersioning(a.ctx, a.settings.RcloneConfig, remoteName, bucket)
+}
+
+// SetBucketVersioning 开启或暂停桶版本控制。
+func (a *App) SetBucketVersioning(remoteName, bucket string, enabled bool) error {
+	return s3ops.SetBucketVersioning(a.ctx, a.settings.RcloneConfig, remoteName, bucket, enabled)
 }
 
 // DirSize 返回目录递归大小（字节），供文件列表自动统计使用。
@@ -1014,6 +1304,11 @@ func (a *App) Size(remotePath string) (string, error) {
 
 // Presign 生成 7 天有效的下载链接。
 func (a *App) Presign(remotePath string) (string, error) {
+	return a.PresignWithHours(remotePath, 7*24)
+}
+
+// PresignWithHours 生成指定有效期的下载链接，最长 7 天（S3 预签名上限）。
+func (a *App) PresignWithHours(remotePath string, hours int) (string, error) {
 	colon := strings.Index(remotePath, ":")
 	if colon <= 0 {
 		return "", fmt.Errorf("路径格式应为 连接:桶/对象")
@@ -1026,7 +1321,13 @@ func (a *App) Presign(remotePath string) (string, error) {
 	}
 	bucket := rest[:slash]
 	key := rest[slash+1:]
-	return policy.Presign(a.ctx, a.settings.RcloneConfig, remoteName, bucket, key, 7*24*time.Hour)
+	if hours <= 0 {
+		hours = 24
+	}
+	if hours > 7*24 {
+		hours = 7 * 24
+	}
+	return policy.Presign(a.ctx, a.settings.RcloneConfig, remoteName, bucket, key, time.Duration(hours)*time.Hour)
 }
 
 // UploadFolder 递归上传本地目录。
@@ -1163,18 +1464,13 @@ func (a *App) DownloadBatch(remotePaths []string, localDir string) (string, erro
 		go func(target string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			local, err := transfer.DownloadWithProgress(a.ctx, a.settings.RcloneConfig, target, localDir, a.downloadStreams())
+			_, err := transfer.DownloadWithProgress(a.ctx, a.settings.RcloneConfig, target, localDir, a.downloadStreams())
 			mu.Lock()
 			if err != nil {
 				failed++
 				problems = append(problems, filepath.Base(target)+"："+err.Error())
 			} else {
 				success++
-				size := int64(0)
-				if info, statErr := os.Stat(local); statErr == nil {
-					size = info.Size()
-				}
-				download.Add(target, local, size)
 			}
 			mu.Unlock()
 		}(path)
@@ -1189,11 +1485,7 @@ func (a *App) DownloadBatch(remotePaths []string, localDir string) (string, erro
 
 // DownloadFolder 递归下载远程目录。
 func (a *App) DownloadFolder(remoteDir, localDir string) error {
-	if err := transfer.DownloadFolder(a.ctx, a.settings.RcloneConfig, remoteDir, localDir); err != nil {
-		return err
-	}
-	download.Add(remoteDir, localDir, 0)
-	return nil
+	return transfer.DownloadFolder(a.ctx, a.settings.RcloneConfig, remoteDir, localDir)
 }
 
 // CreateBucket 新建桶。

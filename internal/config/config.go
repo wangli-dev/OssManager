@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"OssManager/internal/vault"
 )
 
 // Settings 是程序级设置；字段与 C# 版本保持兼容，便于从旧版本迁移。
@@ -32,6 +34,10 @@ type Settings struct {
 	AutoUpdate bool `json:"autoUpdate"`
 	// AutoStart 开启后登录 Windows 时自动启动后台挂载进程（不显示主窗口）。
 	AutoStart bool `json:"autoStart"`
+	// Notifications 开启后传输完成或失败时发送 Windows 通知。
+	Notifications bool `json:"notifications"`
+	// TransferRetries 是失败传输的自动重试次数，0 表示不自动重试。
+	TransferRetries int `json:"transferRetries"`
 }
 
 // Connection 是 rclone.conf 中一个连接的公开信息，不含密钥。
@@ -61,9 +67,13 @@ func SettingsPath() string {
 
 // LoadSettings 读取设置；首次启动时尝试从 C# 版本迁移 rclone 配置路径。
 func LoadSettings() Settings {
-	value := Settings{Theme: "light", AutoSizeDelay: 5, AutoSizeInterval: 2, AutoUpdate: true}
+	value := Settings{Theme: "light", AutoSizeDelay: 5, AutoSizeInterval: 2, AutoUpdate: true, Notifications: true}
 	if data, err := os.ReadFile(SettingsPath()); err == nil {
 		_ = json.Unmarshal(data, &value)
+		// 旧设置没有通知字段，升级后默认开启。
+		if !strings.Contains(string(data), `"notifications"`) {
+			value.Notifications = true
+		}
 	} else if old := legacySettingsPath(); old != "" {
 		if data, err := os.ReadFile(old); err == nil {
 			var modern Settings
@@ -188,7 +198,7 @@ func SaveSettings(value Settings) error {
 
 // ListConnections 解析 rclone.conf，返回按文件顺序排列的连接列表。
 func ListConnections(confPath string) ([]Connection, error) {
-	data, err := os.ReadFile(confPath)
+	data, err := vault.ReadFile(confPath)
 	if err != nil {
 		return nil, err
 	}
@@ -242,7 +252,7 @@ func ListConnections(confPath string) ([]Connection, error) {
 // remoteOptions 返回指定连接的非敏感配置项，供挂载与策略读取使用。
 func RemoteOptions(confPath, name string) map[string]string {
 	result := map[string]string{}
-	data, err := os.ReadFile(confPath)
+	data, err := vault.ReadFile(confPath)
 	if err != nil {
 		return result
 	}

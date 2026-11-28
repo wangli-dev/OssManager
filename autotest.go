@@ -8,6 +8,7 @@ import (
 	"OssManager/internal/mount"
 	"OssManager/internal/policy"
 	"OssManager/internal/rclonefs"
+	"OssManager/internal/vault"
 )
 
 func driveExists(drive string) bool {
@@ -18,6 +19,12 @@ func driveExists(drive string) bool {
 // runAutotest 是开发期自检：不使用界面，直接验证连接、浏览、策略、挂载与卸载。
 func runAutotest() {
 	settings := config.LoadSettings()
+	if err := vault.Init(config.DataDir()); err != nil {
+		logf("autotest vault init err=%v", err)
+	}
+	if vault.Unlocked() {
+		_ = vault.EnsureConfigEncrypted(settings.RcloneConfig)
+	}
 	ctx := context.Background()
 	logf("autotest start conf=%s", settings.RcloneConfig)
 	connections, err := config.ListConnections(settings.RcloneConfig)

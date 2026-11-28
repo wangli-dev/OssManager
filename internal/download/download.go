@@ -11,14 +11,19 @@ import (
 	"OssManager/internal/config"
 )
 
-// Record 是一条下载记录，用于回看历史下载位置。
+// Record 是一条传输记录，用于回看历史上传、下载与复制位置。
 type Record struct {
 	Time      string `json:"time"`
+	Kind      string `json:"kind,omitempty"`
 	Remote    string `json:"remote"`
 	Name      string `json:"name"`
 	Path      string `json:"path"`
 	LocalPath string `json:"localPath"`
 	Size      int64  `json:"size"`
+	Status    string `json:"status,omitempty"`
+	Error     string `json:"error,omitempty"`
+	Source    string `json:"source,omitempty"`
+	Target    string `json:"target,omitempty"`
 }
 
 const maxRecords = 500
@@ -63,21 +68,37 @@ func Read() []Record {
 
 // Add 追加一条下载记录。
 func Add(remotePath, localPath string, size int64) {
+	AddTask("download", remotePath, localPath, size, "done", "")
+}
+
+// AddTask 追加一条传输记录；kind 为 download/upload/copy 等，status 为 done/error。
+func AddTask(kind, source, target string, size int64, status, errText string) {
 	mu.Lock()
 	defer mu.Unlock()
+	if kind == "" {
+		kind = "download"
+	}
 	records := readLocked()
 	record := Record{
 		Time:      time.Now().Format("2006-01-02 15:04:05"),
-		Path:      remotePath,
-		LocalPath: localPath,
+		Kind:      kind,
+		Path:      source,
+		LocalPath: target,
+		Source:    source,
+		Target:    target,
 		Size:      size,
+		Status:    status,
+		Error:     errText,
 	}
-	if colon := strings.Index(remotePath, ":"); colon > 0 {
-		record.Remote = remotePath[:colon]
+	if colon := strings.Index(source, ":"); colon > 0 {
+		record.Remote = source[:colon]
+	} else if kind == "upload" {
+		// 上传的源是本地路径，连接位置取目标远程目录。
+		record.Remote = target
 	}
-	record.Name = remotePath
-	if slash := strings.LastIndex(strings.ReplaceAll(remotePath, "\\", "/"), "/"); slash >= 0 {
-		record.Name = remotePath[slash+1:]
+	record.Name = source
+	if slash := strings.LastIndex(strings.ReplaceAll(source, "\\", "/"), "/"); slash >= 0 {
+		record.Name = source[slash+1:]
 	}
 	records = append([]Record{record}, records...)
 	if len(records) > maxRecords {

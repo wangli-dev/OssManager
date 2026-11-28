@@ -29,7 +29,16 @@ const state = {
   connSelected: '',
   editType: 'minio',
   editProtocol: 'sftp',
+  editAuth: 'password',
+  editProvider: '',
   editSmbDisabled: false,
+  // 递归搜索：结果与当前目录列表分开保存，清空关键字即可回到普通浏览。
+  search: { active: false, keyword: '', results: [], busy: false },
+  typeFilter: '',
+  focused: '',
+  mountStatus: [],
+  vault: { passwordEnabled: false, unlocked: true, mode: 'dpapi' },
+  transferTasks: [],
 };
 
 let dragName = null;
@@ -366,7 +375,11 @@ function openMoreMenu(event) {
     { label: '导出连接…', action: exportJson },
     { separator: true },
     { label: '切换主题', action: toggleTheme },
+    { label: '快捷键…', action: () => document.getElementById('shortcuts-dialog').showModal() },
     { separator: true },
+    ...(state.vault && state.vault.passwordEnabled && !state.vault.unlocked
+      ? [{ label: '解锁凭据…', action: async () => { if (await showUnlockDialog()) { await refresh(); } } }]
+      : []),
     { label: '关于…', action: openAbout },
     { label: '设置…', action: openSettings },
   ]);
@@ -378,6 +391,7 @@ function refreshCurrentView() {
     return;
   }
   if (state.active) {
+    if (state.search.active) { runSearch(); return; }
     showBrowseLoading(state.active + ':' + state.path);
     loadEntries();
   }
@@ -652,6 +666,122 @@ function clearFilter() {
   state.filter = '';
   const input = document.getElementById('filter-input');
   if (input) input.value = '';
+  clearSearch();
+}
+
+// ===== 递归搜索与类型筛选 =====
+const TYPE_EXTS = {
+  image: ['.jpg', '.jpeg', '.png', '.gif', '.webp', '.bmp', '.svg', '.tif', '.tiff', '.heic'],
+  video: ['.mp4', '.mkv', '.mov', '.avi', '.webm', '.flv', '.wmv', '.m4v'],
+  audio: ['.mp3', '.wav', '.flac', '.aac', '.ogg', '.m4a', '.wma'],
+  doc: ['.pdf', '.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx', '.txt', '.md', '.csv', '.json', '.xml'],
+  archive: ['.zip', '.rar', '.7z', '.tar', '.gz', '.bz2', '.xz', '.iso'],
+  code: ['.js', '.ts', '.go', '.py', '.java', '.c', '.cpp', '.h', '.css', '.html', '.sh', '.sql', '.yaml', '.yml'],
+};
+
+function typeMatches(name) {
+  const list = TYPE_EXTS[state.typeFilter];
+  if (!list) return true;
+  const value = String(name || '').toLowerCase();
+  return list.some((ext) => value.endsWith(ext));
+}
+
+function clearSearch() {
+  state.search = { active: false, keyword: '', results: [], busy: false };
+  const button = document.getElementById('filter-scope');
+  if (button) { button.textContent = '当前目录'; button.classList.remove('active'); }
+  const input = document.getElementById('filter-input');
+  if (input) input.placeholder = '筛选当前目录（名称包含关键字）';
+}
+
+function toggleSearchScope() {
+  state.search.active = !state.search.active;
+  const button = document.getElementById('filter-scope');
+  if (button) {
+    button.textContent = state.search.active ? '递归搜索' : '当前目录';
+    button.classList.toggle('active', state.search.active);
+  }
+  const input = document.getElementById('filter-input');
+  if (input) input.placeholder = state.search.active ? '递归搜索当前连接（名称 / 扩展名）' : '筛选当前目录（名称包含关键字）';
+  state.multi.clear();
+  state.selected = null;
+  if (state.search.active) runSearch();
+  else { state.search.results = []; renderEntries(); }
+}
+
+let searchTimer = null;
+function scheduleSearch() {
+  if (searchTimer) clearTimeout(searchTimer);
+  searchTimer = setTimeout(runSearch, 450);
+}
+
+let searchSeq = 0;
+async function runSearch() {
+  if (!state.active) return;
+  const keyword = String(state.filter || '').trim();
+  if (!keyword && !state.typeFilter) { state.search.results = []; renderEntries(); return; }
+  if (!state.search.active) return;
+  const seq = ++searchSeq;
+  state.search.keyword = keyword;
+  state.search.busy = true;
+  state.multi.clear();
+  state.selected = null;
+  renderEntries();
+  try {
+    const results = await api().Search(state.active + ':' + state.path, {
+      keyword,
+      recursive: true,
+      extensions: state.typeFilter ? (TYPE_EXTS[state.typeFilter] || []) : [],
+      limit: 500,
+    });
+    if (seq !== searchSeq || !state.active) return;
+    state.search.results = (results || []).map((item) => ({
+      ...item,
+      name: item.path || item.name,
+      isSearch: true,
+    }));
+    state.search.busy = false;
+    state.page = 0;
+    renderEntries();
+  } catch (err) {
+    if (seq !== searchSeq) return;
+    state.search.busy = false;
+    state.search.results = [];
+    notify('搜索失败：' + (describeError(err) || err), true);
+    renderEntries();
+  }
+}
+
+// remoteRelativePath 把列表中的名称转换为相对连接根目录的路径；搜索结果是完整相对路径。
+function remoteRelativePath(name) {
+  if (state.search.active) return name;
+  return state.path ? state.path + '/' + name : name;
+}
+
+function searchEntryRemotePath(name) {
+  return state.active + ':' + remoteRelativePath(name);
+}
+
+// openEntry 按当前是否在递归搜索中决定进入目录的方式。
+function openEntry(name, isDir) {
+  if (isDir) {
+    if (state.search.active) navigateRemote(remoteRelativePath(name));
+    else enterDir(name);
+    return;
+  }
+  previewEntry(searchEntryRemotePath(name));
+}
+
+// currentBucket 返回当前路径所在的桶；根目录本身返回空。
+function currentBucket() {
+  return String(state.path || '').split('/').filter(Boolean)[0] || '';
+}
+
+// currentKeyPrefix 返回桶内前缀，用于版本列表按目录过滤。
+function currentKeyPrefix() {
+  const parts = String(state.path || '').split('/').filter(Boolean);
+  if (parts.length <= 1) return '';
+  return parts.slice(1).join('/') + '/';
 }
 
 // 标题栏显示当前标签与路径，关掉全部标签后恢复程序名。
@@ -870,11 +1000,28 @@ function renderShell() {
         </div>
         <div class="crumbs" id="crumbs">
           <div class="crumb-nav" id="crumb-nav"></div>
+          <select id="type-filter" class="type-filter" title="按类型筛选">
+            <option value="">全部类型</option>
+            <option value="image">图片</option>
+            <option value="video">视频</option>
+            <option value="audio">音频</option>
+            <option value="doc">文档</option>
+            <option value="archive">压缩包</option>
+            <option value="code">代码</option>
+          </select>
           <input id="filter-input" placeholder="筛选当前目录（名称包含关键字）" />
+          <button id="filter-scope" class="chip" title="切换当前目录/递归搜索">当前目录</button>
           <span id="filter-stat"></span>
           <button id="btn-list-refresh" class="icon-btn" title="刷新当前目录">${ICONS.refresh}</button>
         </div>
         <div id="entries"></div>
+        <div class="remote-actions" id="remote-actions" style="display:none">
+          <span id="remote-selected-count"></span>
+          <button id="remote-download-selected">下载</button>
+          <button id="remote-copy-selected">复制到…</button>
+          <button id="remote-delete-selected" class="danger">删除</button>
+          <button id="remote-clear-selection">取消选择</button>
+        </div>
         <div class="local-actions" id="local-actions" style="display:none">
           <span id="local-selected-count"></span>
           <button id="local-copy-selected">复制到…</button>
@@ -915,6 +1062,26 @@ function renderShell() {
         <button id="edit-secret-eye" type="button" title="显示/隐藏密钥">${ICONS.eye}</button>
       </div>
       <div id="edit-region-row"><label>区域（可空）</label><input id="edit-region" /></div>
+      <div id="edit-provider-row">
+        <label>服务商预设</label>
+        <select id="edit-provider"></select>
+      </div>
+      <div id="edit-token-row"><label>会话令牌（临时凭据，可空）</label><input id="edit-token" /></div>
+      <label class="chk" id="edit-pathstyle-row"><input type="checkbox" id="edit-pathstyle" /> 使用路径风格访问（MinIO / Ceph 常用）</label>
+      <div id="edit-tenant-row"><label>Tenant（Swift，可空）</label><input id="edit-tenant" /></div>
+      <div id="edit-sftp-auth-row">
+        <label>认证方式</label>
+        <div class="segmented" id="edit-sftp-auth">
+          <button type="button" data-auth="password" class="active">密码</button>
+          <button type="button" data-auth="key">私钥</button>
+        </div>
+      </div>
+      <div id="edit-keyfile-row">
+        <label>私钥文件</label>
+        <div class="input-row"><input id="edit-keyfile" placeholder="例如 C:\Users\me\.ssh\id_ed25519" /><button id="edit-keyfile-pick" class="icon-btn" title="选择私钥">${ICONS.folderOpen}</button></div>
+      </div>
+      <label class="chk" id="edit-agent-row"><input type="checkbox" id="edit-agent" /> 使用 ssh-agent</label>
+      <label class="chk" id="edit-tls-row"><input type="checkbox" id="edit-tls" /> 使用显式 TLS（FTPS）</label>
       <h3 class="form-head" id="edit-mount-head">挂载</h3>
       <div class="row" id="edit-mount-row">
         <div>
@@ -977,6 +1144,14 @@ function renderShell() {
       </select>
       <label class="chk"><input type="checkbox" id="set-autostart" /> 开机自动启动后台挂载服务（不显示主窗口）</label>
       <p class="hint">登录 Windows 后在后台恢复挂载；关闭主界面不会卸载盘符。</p>
+      <h3>凭据安全</h3>
+      <p class="hint" id="set-vault-state">连接配置默认使用 Windows DPAPI 加密，当前用户可自动解锁。</p>
+      <div class="row">
+        <button id="set-master-enable">启用主密码…</button>
+        <button id="set-master-change">修改主密码…</button>
+        <button id="set-master-disable">关闭主密码…</button>
+      </div>
+      <p class="hint">开启主密码后，打开程序需要输入密码；后台挂载服务会在主界面解锁后恢复。</p>
       <h3>连接与文件</h3>
       <label>连接配置文件</label>
       <div class="input-row"><input id="set-config" /><button id="set-config-pick" class="icon-btn" title="选择文件">${ICONS.folderOpen}</button></div>
@@ -996,7 +1171,9 @@ function renderShell() {
       <div class="row">
         <div><label>并发传输数（同时下载/上传的文件数）</label><input id="set-transfers" type="number" min="1" max="16" /></div>
         <div><label>下载线程数（单文件分片，1 为不分片）</label><input id="set-streams" type="number" min="1" max="16" /></div>
+        <div><label>失败自动重试次数</label><input id="set-retries" type="number" min="0" max="5" /></div>
       </div>
+      <label class="chk"><input type="checkbox" id="set-notifications" /> 传输完成或失败时发送 Windows 通知</label>
       <label>拖拽远程文件时</label>
       <select id="set-drag-mode">
         <option value="panes">在应用内拖到页签（复制 / 上传 / 下载）</option>
@@ -1153,6 +1330,83 @@ function renderShell() {
         <button id="update-now" class="primary">重启并安装</button>
       </div>
     </dialog>
+    <dialog id="vault-unlock-dialog" class="confirm">
+      <h2>解锁凭据</h2>
+      <p class="hint">连接配置已启用主密码保护，请输入主密码后继续。</p>
+      <input id="vault-unlock-password" type="password" placeholder="主密码" />
+      <p id="vault-unlock-error" class="hint error"></p>
+      <div class="footer">
+        <button id="vault-unlock-later">稍后</button>
+        <button id="vault-unlock-ok" class="primary">解锁</button>
+      </div>
+    </dialog>
+    <dialog id="password-dialog" class="confirm">
+      <h2 id="password-title">主密码</h2>
+      <p id="password-hint" class="hint"></p>
+      <div id="password-fields"></div>
+      <p id="password-error" class="hint error"></p>
+      <div class="footer">
+        <button id="password-cancel">取消</button>
+        <button id="password-ok" class="primary">确定</button>
+      </div>
+    </dialog>
+    <dialog id="credentials-dialog" class="confirm">
+      <h2>连接凭据</h2>
+      <div id="credentials-body" class="about-info"></div>
+      <div class="footer">
+        <button id="credentials-copy-account">复制账号</button>
+        <button id="credentials-copy-secret">复制密钥</button>
+        <button id="credentials-close" class="primary">关闭</button>
+      </div>
+    </dialog>
+    <dialog id="meta-dialog" class="meta">
+      <h2><span id="meta-title">对象元数据</span><button id="meta-x" class="dialog-x" title="关闭">${ICONS.close}</button></h2>
+      <div class="meta-grid">
+        <div><label>Content-Type</label><input id="meta-content-type" /></div>
+        <div><label>Cache-Control</label><input id="meta-cache-control" /></div>
+        <div><label>Content-Disposition</label><input id="meta-content-disposition" /></div>
+        <div><label>Content-Encoding</label><input id="meta-content-encoding" /></div>
+        <div><label>存储类</label><select id="meta-storage-class">
+          <option value="">保持当前</option>
+          <option>STANDARD</option><option>STANDARD_IA</option><option>ONEZONE_IA</option>
+          <option>INTELLIGENT_TIERING</option><option>GLACIER</option><option>GLACIER_IR</option>
+          <option>DEEP_ARCHIVE</option><option>REDUCED_REDUNDANCY</option>
+        </select></div>
+        <div><label>版本</label><input id="meta-version" readonly /></div>
+      </div>
+      <h3>用户元数据</h3>
+      <div id="meta-rows" class="kv-list"></div>
+      <button id="meta-add-row">+ 添加元数据</button>
+      <h3>标签</h3>
+      <div id="tag-rows" class="kv-list"></div>
+      <button id="tag-add-row">+ 添加标签</button>
+      <div class="footer">
+        <button id="meta-restore" class="danger">恢复归档对象…</button>
+        <button id="meta-cancel">取消</button>
+        <button id="meta-save" class="primary">保存元数据</button>
+      </div>
+    </dialog>
+    <dialog id="versions-dialog" class="versions">
+      <h2><span id="versions-title">对象版本</span><button id="versions-x" class="dialog-x" title="关闭">${ICONS.close}</button></h2>
+      <div class="versions-bar">
+        <span id="versions-state" class="hint"></span>
+        <button id="versions-toggle">启用版本控制</button>
+        <button id="versions-refresh">刷新</button>
+      </div>
+      <div id="versions-body" class="history-list"></div>
+      <div class="footer"><button id="versions-close" class="primary">关闭</button></div>
+    </dialog>
+    <dialog id="shortcuts-dialog" class="confirm">
+      <h2>快捷键</h2>
+      <div class="shortcuts">
+        <p><b>Enter</b> 打开目录 / 预览文件　<b>Backspace</b> 上级目录</p>
+        <p><b>↑ ↓</b> 移动焦点　<b>Space</b> 预览　<b>F2</b> 重命名　<b>Delete</b> 删除</p>
+        <p><b>Ctrl+A</b> 全选　<b>Ctrl+F</b> 筛选/搜索　<b>F5</b> 刷新</p>
+        <p><b>Ctrl+L</b> 编辑路径　<b>Ctrl+Shift+N</b> 新建目录</p>
+        <p><b>Ctrl+C</b> 复制到剪贴板　<b>Ctrl+V</b> 粘贴上传</p>
+      </div>
+      <div class="footer"><button id="shortcuts-close" class="primary">关闭</button></div>
+    </dialog>
     <dialog id="confirm-dialog" class="confirm">
       <h2><span id="confirm-title">确认删除</span><button id="confirm-x" class="dialog-x" title="关闭">${ICONS.close}</button></h2>
       <p id="confirm-text" class="confirm-text"></p>
@@ -1227,8 +1481,50 @@ function renderShell() {
   document.getElementById('filter-input').oninput = (e) => {
     state.filter = e.target.value;
     state.page = 0;
-    renderEntries();
+    if (state.search.active) scheduleSearch();
+    else renderEntries();
   };
+  document.getElementById('filter-input').onkeydown = (e) => {
+    if (e.key === 'Enter' && state.search.active) { e.preventDefault(); runSearch(); }
+  };
+  document.getElementById('type-filter').onchange = (e) => {
+    state.typeFilter = e.target.value;
+    state.page = 0;
+    if (state.search.active) runSearch();
+    else renderEntries();
+  };
+  document.getElementById('filter-scope').onclick = toggleSearchScope;
+  document.getElementById('remote-download-selected').onclick = downloadSelected;
+  document.getElementById('remote-copy-selected').onclick = (e) => {
+    const source = remoteSelectionSource();
+    if (source) openCopyMenu(e.currentTarget, source);
+  };
+  document.getElementById('remote-delete-selected').onclick = deleteRemoteSelection;
+  document.getElementById('remote-clear-selection').onclick = () => { state.multi.clear(); state.selected = null; renderEntries(); };
+  document.getElementById('set-master-enable').onclick = enableMasterPassword;
+  document.getElementById('set-master-change').onclick = changeMasterPassword;
+  document.getElementById('set-master-disable').onclick = disableMasterPassword;
+  document.getElementById('vault-unlock-ok').onclick = submitUnlockDialog;
+  document.getElementById('vault-unlock-later').onclick = () => finishUnlockDialog(false);
+  document.getElementById('vault-unlock-password').onkeydown = (e) => { if (e.key === 'Enter') submitUnlockDialog(); };
+  document.getElementById('password-cancel').onclick = () => finishPasswordDialog(null);
+  document.getElementById('password-ok').onclick = submitPasswordDialog;
+  document.getElementById('password-dialog').addEventListener('cancel', (e) => { e.preventDefault(); finishPasswordDialog(null); });
+  document.getElementById('vault-unlock-dialog').addEventListener('cancel', (e) => { e.preventDefault(); finishUnlockDialog(false); });
+  document.getElementById('credentials-close').onclick = () => document.getElementById('credentials-dialog').close();
+  document.getElementById('credentials-copy-account').onclick = () => copyCredentialField('account');
+  document.getElementById('credentials-copy-secret').onclick = () => copyCredentialField('secret');
+  document.getElementById('meta-x').onclick = () => document.getElementById('meta-dialog').close();
+  document.getElementById('meta-cancel').onclick = () => document.getElementById('meta-dialog').close();
+  document.getElementById('meta-save').onclick = saveObjectMeta;
+  document.getElementById('meta-restore').onclick = restoreArchiveObject;
+  document.getElementById('meta-add-row').onclick = () => addKvRow('meta-rows', '');
+  document.getElementById('tag-add-row').onclick = () => addKvRow('tag-rows', '');
+  document.getElementById('versions-x').onclick = () => document.getElementById('versions-dialog').close();
+  document.getElementById('versions-close').onclick = () => document.getElementById('versions-dialog').close();
+  document.getElementById('versions-toggle').onclick = toggleBucketVersioning;
+  document.getElementById('versions-refresh').onclick = loadVersions;
+  document.getElementById('shortcuts-close').onclick = () => document.getElementById('shortcuts-dialog').close();
   bindResizers();
   restorePaneWidths();
   document.getElementById('history-close').onclick = () => document.getElementById('history-dialog').close();
@@ -1260,6 +1556,14 @@ function renderShell() {
   document.querySelectorAll('#edit-protocol button').forEach((button) => {
     button.onclick = (e) => { e.stopPropagation(); state.editProtocol = button.dataset.protocol; applyEditType(); };
   });
+  document.querySelectorAll('#edit-sftp-auth button').forEach((button) => {
+    button.onclick = (e) => { e.stopPropagation(); state.editAuth = button.dataset.auth; applyEditType(); };
+  });
+  document.getElementById('edit-provider').onchange = (e) => applyProviderPreset(e.target.value, false);
+  document.getElementById('edit-keyfile-pick').onclick = async () => {
+    const path = await api().PickFile();
+    if (path) document.getElementById('edit-keyfile').value = path;
+  };
   document.getElementById('edit-secret-eye').onclick = () => {
     const input = document.getElementById('edit-secret');
     const eye = document.getElementById('edit-secret-eye');
@@ -1324,6 +1628,13 @@ async function boot() {
   renderTabs();
   if (window.runtime && window.runtime.EventsOn) {
     window.runtime.EventsOn('mounts-changed', () => { refresh(); });
+    window.runtime.EventsOn('vault-changed', () => { refreshVaultState(); });
+    window.runtime.EventsOn('vault-unlocked', () => { refreshVaultState(); refresh(); });
+    window.runtime.EventsOn('transfer-finished', (task) => {
+      const dialog = document.getElementById('history-dialog');
+      if (dialog && dialog.open) refreshDownloadList();
+      if (task && task.status === 'error') toast('传输失败：' + (task.name || '') + ' ' + (task.error || ''), true);
+    });
     window.runtime.EventsOn('update-ready', (version) => {
       refreshUpdateState();
       notify('新版本 ' + (version || '') + ' 已下载，点击右上角「重启安装」完成更新');
@@ -1334,6 +1645,20 @@ async function boot() {
   }
   try {
     state.settings = await api().GetSettings();
+    // 启用主密码时先解锁，再读取连接；否则所有需要凭据的操作都会失败。
+    try {
+      state.vault = await api().GetVaultStatus();
+      if (state.vault && state.vault.passwordEnabled && !state.vault.unlocked) {
+        const unlocked = await showUnlockDialog();
+        if (!unlocked) {
+          setStatus('凭据已锁定，输入主密码后才能访问连接', true);
+          await initLocal();
+          sessionReady = true;
+          startSpeedPoll();
+          return;
+        }
+      }
+    } catch (err) { /* 旧后端没有凭据状态时继续 */ }
     loadFavorites();
     // 兼容旧版本：此前隐藏过收藏栏（favHidden=1）时以收起抽屉的方式保留。
     const savedFavOpen = localStorage.getItem('ossmanager.favOpen');
@@ -1370,6 +1695,7 @@ async function refresh() {
   try {
     state.connections = (await api().ListConnections()) || [];
     state.mounts = (await api().ListMounts()) || {};
+    try { state.mountStatus = (await api().GetMountStatus()) || []; } catch (err) { state.mountStatus = []; }
     try { state.shares = (await api().NetworkShares()) || []; } catch (err) { state.shares = []; }
     if (state.active && !state.connections.some((c) => c.name === state.active)) {
       state.active = null; state.path = ''; state.entries = [];
@@ -1384,6 +1710,38 @@ async function refresh() {
 function mountDriveOf(remote) {
   const target = String(remote || '').replace(/:$/, '');
   return Object.keys(state.mounts).find((drive) => String(state.mounts[drive] || '').replace(/:$/, '') === target) || '';
+}
+
+// mountStatusOf 返回连接对应的后台挂载状态；多条记录时优先返回失败项。
+function mountStatusOf(name) {
+  const target = String(name || '').toLowerCase();
+  const items = (state.mountStatus || []).filter((item) => {
+    const remote = String(item.remote || '');
+    const short = remote.includes(':') ? remote.slice(0, remote.indexOf(':')) : remote;
+    return short.toLowerCase() === target;
+  });
+  return items.find((item) => item.state === 'error') || items[0] || null;
+}
+
+function mountStatusLabel(name) {
+  const item = mountStatusOf(name);
+  if (!item) return '';
+  if (item.state === 'mounted') return (item.drive || '') + ' 已挂载';
+  if (item.state === 'error') return (item.drive || '') + ' 失败';
+  return (item.drive || '') + ' 等待挂载';
+}
+
+function showMountStatus(name) {
+  const item = mountStatusOf(name);
+  if (!item) { notify('没有这个连接的挂载状态', true); return; }
+  const text = [
+    `连接：${connLabel(name)}`,
+    `盘符：${item.drive || '（未知）'}`,
+    `状态：${item.state === 'mounted' ? '已挂载' : item.state === 'error' ? '挂载失败' : '等待挂载'}`,
+    item.error ? `原因：${item.error}` : '',
+    item.updated ? `更新时间：${item.updated}` : '',
+  ].filter(Boolean).join('\n');
+  showConfirm({ title: '挂载状态', text, okText: '知道了', okDanger: false });
 }
 
 // visibleShares 过滤掉由 rclone 挂载产生的网络盘，避免与 OSS 连接重复。
@@ -1645,7 +2003,10 @@ function connectionListHTML() {
       ${share.local ? `<span class="badge">${esc(share.local.replace(/\\$/, ''))}</span>` : ''}</div>`).join('');
   const connections = state.connections.map((c) => {
     const drive = mountDriveOf(c.name);
-    const driveBadge = drive ? `<span class="badge mounted">${esc(drive)}</span>` : '';
+    const status = mountStatusOf(c.name);
+    const driveBadge = drive
+      ? `<span class="badge mounted">${esc(drive)}</span>`
+      : (status && status.state === 'error' ? `<span class="badge mount-error" title="${esc(status.error || '挂载失败')}">挂载失败</span>` : '');
     const active = state.view === 'remote' && state.active === c.name;
     const selected = state.connSelected === 'remote:' + c.name;
     return `<div class="conn${active ? ' active' : ''}${selected ? ' selected' : ''}" data-name="${esc(c.name)}" data-conn-key="remote:${esc(c.name)}" title="双击打开 ${esc(c.displayName || c.name)}">
@@ -1727,8 +2088,10 @@ function bindConnectionList(host) {
         { label: '测试连接', action: () => testConnection(name) },
         { label: '修改名称…', action: () => renameConnection(name) },
         { separator: true },
+        { label: '查看凭据…', action: () => showCredentials(name) },
         { label: '复制连接地址', action: () => copyConnectionAddress(name) },
         { label: '复制连接配置（含密钥）', action: () => copyConnectionConfig(name) },
+        ...(mountStatusOf(name) ? [{ label: '挂载状态：' + mountStatusLabel(name), action: () => showMountStatus(name) }] : []),
         { separator: true },
         { label: mountDriveOf(name) ? '卸载' : '挂载', action: () => (mountDriveOf(name) ? unmountRemote(name) : mountRemote(name)) },
         { separator: true },
@@ -1867,6 +2230,7 @@ async function loadLocalView(path) {
   if (path !== state.localView.path) state.page = 0;
   state.localView.path = path;
   state.localMulti.clear();
+  state.focused = '';
   // 记录到当前本地页签，切换页签往返时回到这里，而不是最初打开的目录。
   if (state.localTab) state.localTab.path = path;
   if (state.view === 'local') renderTabs();
@@ -1923,7 +2287,7 @@ function renderLocalView() {
     const cls = entry.isDir ? 'dir' : 'file';
     const checked = state.localMulti.has(full);
     const size = entry.isDir ? '' : fmtSize(entry.size);
-    return `<tr class="row ${cls}${checked ? ' selected' : ''}" data-full="${esc(full)}" data-select-key="${esc(full)}" data-name="${esc(entry.name)}" data-dir="${entry.isDir}" data-size="${entry.size || 0}" data-time="${esc(entry.modTime || '')}">
+    return `<tr class="row ${cls}${checked ? ' selected' : ''}${state.focused === full ? ' focused' : ''}" data-full="${esc(full)}" data-select-key="${esc(full)}" data-name="${esc(entry.name)}" data-dir="${entry.isDir}" data-size="${entry.size || 0}" data-time="${esc(entry.modTime || '')}">
       <td class="check"><input type="checkbox" id="local-check-${index}" data-check="${esc(full)}"${checked ? ' checked' : ''} /></td>
       <td class="name"><span class="icon">${icon}</span>${esc(entry.name)}</td>
       <td class="size">${esc(size)}</td>
@@ -1981,8 +2345,9 @@ function renderLocalView() {
         syncCheckboxes(host, state.localMulti, 'local-select-all');
       };
     }
-    // 普通单击不勾选；Ctrl 切换勾选，Shift 连选并自动勾选。
+    // 普通单击只移动焦点，不勾选；Ctrl 切换勾选，Shift 连选并自动勾选。
     row.onclick = (e) => {
+      setFocusedRow(full, host);
       if (!e.ctrlKey && !e.metaKey && !e.shiftKey) return;
       const rows = Array.from(host.querySelectorAll('tr.row'));
       const index = rows.indexOf(row);
@@ -2199,6 +2564,17 @@ function updateFooter(extra) {
   setStatus(text);
 }
 
+// setFocusedRow 更新键盘焦点行的高亮，不改变勾选状态。
+function setFocusedRow(name, host) {
+  state.focused = name || '';
+  const table = host || document.getElementById('entries');
+  if (!table) return;
+  table.querySelectorAll('tr.row').forEach((row) => {
+    row.classList.toggle('focused', row.dataset.name === state.focused
+      || row.dataset.selectKey === state.focused);
+  });
+}
+
 // syncCheckboxes 同步行选中样式、复选框与全选框状态。
 function syncCheckboxes(host, selected, allId) {
   const rows = Array.from(host.querySelectorAll('tr.row'));
@@ -2216,11 +2592,13 @@ function syncCheckboxes(host, selected, allId) {
     all.indeterminate = checked > 0 && checked < rows.length;
   }
   updateLocalActions();
+  updateRemoteActions();
 }
 
 function renderEntries() {
   if (state.view === 'local' && state.localTab) { renderLocalView(); return; }
   updateLocalActions();
+  updateRemoteActions();
   const crumbs = document.getElementById('crumbs');
   updateAutoSizeButton();
   crumbs.style.display = state.active ? 'flex' : 'none';
@@ -2249,16 +2627,25 @@ function renderEntries() {
   const host = document.getElementById('entries');
   // 双击空白处返回上一级。
   host.ondblclick = (e) => { if (e.target.closest && e.target.closest('tr.row')) return; goUp(); };
-  const keyword = state.filter.trim().toLowerCase();
-  const filtered = sortEntries(keyword
-    ? state.entries.filter((entry) => String(entry.name).toLowerCase().includes(keyword))
-    : state.entries);
+  const searching = state.search.active;
+  const sourceEntries = searching ? state.search.results : state.entries;
+  const keyword = searching ? '' : state.filter.trim().toLowerCase();
+  const filtered = sortEntries((keyword
+    ? sourceEntries.filter((entry) => String(entry.name).toLowerCase().includes(keyword))
+    : sourceEntries).filter((entry) => typeMatches(entry.name)));
   const pageInfo = paginate(filtered);
   const visible = pageInfo.visible;
   renderPager(pageInfo);
   const stat = document.getElementById('filter-stat');
-  if (stat) stat.textContent = keyword ? `筛选 ${filtered.length} / 共 ${state.entries.length} 项` : '';
-  if (!state.entries.length) { host.innerHTML = '<div class="empty">此位置没有对象</div>'; return; }
+  if (stat) {
+    if (searching) stat.textContent = state.search.busy ? '搜索中…' : `递归搜索 ${filtered.length} 项${filtered.length >= 500 ? '（仅显示前 500 项）' : ''}`;
+    else stat.textContent = keyword || state.typeFilter ? `筛选 ${filtered.length} / 共 ${sourceEntries.length} 项` : '';
+  }
+  if (searching && !sourceEntries.length && state.search.busy) {
+    host.innerHTML = '<div class="empty">正在递归搜索…</div>';
+    return;
+  }
+  if (!sourceEntries.length) { host.innerHTML = `<div class="empty">${searching ? '没有匹配的条目' : '此位置没有对象'}</div>`; return; }
 
   const { width: nameWidth, tableWidth } = computeNameWidth(filtered);
   const arrow = (key) => (state.sort.key === key ? (state.sort.dir > 0 ? ' ▲' : ' ▼') : '');
@@ -2270,7 +2657,7 @@ function renderEntries() {
     const checked = state.multi.has(en.name);
     const icon = en.isDir ? ICONS.folder : ICONS.file;
     const size = en.isDir ? (en.sizeComputed ? fmtSize(en.size) : '') : fmtSize(en.size);
-    return `<tr class="row ${cls}${checked ? ' selected' : ''}" data-name="${esc(en.name)}" data-select-key="${esc(en.name)}" data-dir="${en.isDir}">
+    return `<tr class="row ${cls}${checked ? ' selected' : ''}${state.focused === en.name ? ' focused' : ''}" data-name="${esc(en.name)}" data-select-key="${esc(en.name)}" data-dir="${en.isDir}">
       <td class="check"><input type="checkbox" id="check-${index}" data-check="${esc(en.name)}"${checked ? ' checked' : ''} /></td>
       <td class="name"><span class="icon">${icon}</span>${esc(en.name)}</td>
       <td class="size">${esc(size)}</td>
@@ -2311,15 +2698,15 @@ function renderEntries() {
   host.querySelectorAll('tr.row').forEach((row) => {
     row.draggable = true;
     row.ondragstart = (e) => {
-      const prefix = state.active + ':' + (state.path ? state.path + '/' : '');
-      const remotePath = prefix + row.dataset.name;
+      const prefix = state.active + ':';
+      const remotePath = prefix + remoteRelativePath(row.dataset.name);
       const picked = state.multi.size > 1 && state.multi.has(row.dataset.name)
         ? Array.from(state.multi).filter((item) => {
-          const entry = state.entries.find((one) => one.name === item);
+          const entry = sourceEntries.find((one) => one.name === item);
           return entry && !entry.isDir;
         })
         : [row.dataset.name];
-      const paths = (picked.length ? picked : [row.dataset.name]).map((name) => prefix + name);
+      const paths = (picked.length ? picked : [row.dataset.name]).map((name) => prefix + remoteRelativePath(name));
       if (state.settings && state.settings.dragMode === 'shell') {
         e.preventDefault();
         if (row.dataset.dir === 'true') { toast('目录拖出暂不支持，请使用右键「下载目录…」'); return; }
@@ -2356,17 +2743,18 @@ function renderEntries() {
           multiAnchor = index;
         }
         state.selected = turnOn
-          ? { name, isDir: row.dataset.dir === 'true', path: state.active + ':' + (state.path ? state.path + '/' : '') + name }
+          ? { name, isDir: row.dataset.dir === 'true', path: searchEntryRemotePath(name) }
           : null;
         syncCheckboxes(host, state.multi, 'select-all');
-        const picked = state.entries.find((item) => item.name === name);
+        const picked = sourceEntries.find((item) => item.name === name);
         updateFooter(turnOn && state.multi.size === 1 && picked
           ? `选中：${name}${picked.isDir ? '（目录）' : '（' + fmtSize(picked.size) + '）'}`
           : (state.multi.size > 1 ? `已选 ${state.multi.size} 项` : undefined));
       };
     }
-    // 普通单击不勾选；按住 Ctrl 切换勾选，按住 Shift 连选并自动勾选。
+    // 普通单击只移动焦点，不勾选；按住 Ctrl 切换勾选，按住 Shift 连选并自动勾选。
     row.onclick = (e) => {
+      setFocusedRow(row.dataset.name, host);
       if (!e.ctrlKey && !e.metaKey && !e.shiftKey) return;
       const rows = Array.from(host.querySelectorAll('tr.row'));
       const index = rows.indexOf(row);
@@ -2377,17 +2765,17 @@ function renderEntries() {
         const to = Math.max(anchor, index);
         if (!e.ctrlKey && !e.metaKey) state.multi.clear();
         for (let i = from; i <= to; i++) state.multi.add(rows[i].dataset.name);
-        state.selected = { name, isDir: row.dataset.dir === 'true', path: state.active + ':' + (state.path ? state.path + '/' : '') + name };
+        state.selected = { name, isDir: row.dataset.dir === 'true', path: searchEntryRemotePath(name) };
       } else {
         if (state.multi.has(name)) state.multi.delete(name);
         else state.multi.add(name);
         multiAnchor = index;
         state.selected = state.multi.has(name)
-          ? { name, isDir: row.dataset.dir === 'true', path: state.active + ':' + (state.path ? state.path + '/' : '') + name }
+          ? { name, isDir: row.dataset.dir === 'true', path: searchEntryRemotePath(name) }
           : null;
       }
       syncCheckboxes(host, state.multi, 'select-all');
-      const picked = state.entries.find((item) => item.name === name);
+      const picked = sourceEntries.find((item) => item.name === name);
       updateFooter(state.multi.size > 1
         ? `已选 ${state.multi.size} 项`
         : (state.selected && picked ? `选中：${name}${picked.isDir ? '（目录）' : '（' + fmtSize(picked.size) + '）'}` : undefined));
@@ -2396,7 +2784,7 @@ function renderEntries() {
       button.onclick = (e) => {
         e.stopPropagation();
         const name = row.dataset.name;
-        const remotePath = state.active + ':' + (state.path ? state.path + '/' : '') + name;
+        const remotePath = searchEntryRemotePath(name);
         const op = button.dataset.op;
         if (op === 'enter') enterDir(name);
         else if (op === 'size') showSize(remotePath);
@@ -2410,23 +2798,21 @@ function renderEntries() {
         else if (op === 'delete') deleteEntry(name, row.dataset.dir === 'true');
       };
     });
-    row.ondblclick = () => {
-      if (row.dataset.dir === 'true') enterDir(row.dataset.name);
-      else previewEntry(state.active + ':' + (state.path ? state.path + '/' : '') + row.dataset.name);
-    };
+    row.ondblclick = () => openEntry(row.dataset.name, row.dataset.dir === 'true');
     row.oncontextmenu = (e) => {
       e.preventDefault();
       const name = row.dataset.name;
       const isDir = row.dataset.dir === 'true';
-      const remotePath = state.active + ':' + (state.path ? state.path + '/' : '') + name;
+      const remotePath = searchEntryRemotePath(name);
       const items = [];
       if (isDir) {
-        items.push({ label: '进入', action: () => enterDir(name) });
+        items.push({ label: '进入', action: () => openEntry(name, true) });
         items.push({ label: '统计占用…', action: () => showSize(remotePath) });
         items.push({ label: '复制到', children: copyTargetItems(remoteCopySource(name, true)) });
-        if (!state.path) {
+        if (!state.search.active && !state.path) {
           items.push({ separator: true });
           items.push({ label: '编辑桶策略…', action: () => openPolicy(name) });
+          items.push({ label: '版本管理…', action: () => openVersions(name, '') });
           items.push({ label: '新建桶…', action: () => createBucket() });
         }
       } else {
@@ -2435,7 +2821,9 @@ function renderEntries() {
         items.push({ label: '复制到', children: copyTargetItems(remoteCopySource(name, false)) });
         items.push({ label: '编辑文本…', action: () => editText(remotePath) });
         items.push({ separator: true });
-        items.push({ label: '复制下载链接（7 天）', action: () => copyLink(remotePath) });
+        items.push({ label: '复制下载链接…', action: () => copyLink(remotePath) });
+        items.push({ label: '元数据 / 标签…', action: () => openObjectMeta(remotePath) });
+        items.push({ label: '历史版本…', action: () => openVersions(currentBucket(), currentKeyPrefix()) });
         items.push({ label: '对象属性…', action: () => showInfo(remotePath) });
         items.push({ label: '设置过期…', action: () => setExpiry(remotePath) });
       }
@@ -3033,6 +3421,7 @@ function dirOf(path) {
 function navigateRemote(path) {
   state.selected = null;
   state.multi.clear();
+  state.focused = '';
   clearFilter();
   state.page = 0;
   state.path = path;
@@ -3173,8 +3562,13 @@ async function openEdit(name, presetType) {
   secretInput.type = 'password';
   secretInput.value = '';
   document.getElementById('edit-secret-eye').innerHTML = ICONS.eye;
-  const fields = { 'edit-name': '', 'edit-endpoint': '', 'edit-account': '', 'edit-region': '', 'edit-volume': '' };
+  const fields = { 'edit-name': '', 'edit-endpoint': '', 'edit-account': '', 'edit-region': '', 'edit-volume': '', 'edit-token': '', 'edit-tenant': '', 'edit-keyfile': '' };
   Object.keys(fields).forEach((id) => { document.getElementById(id).value = fields[id]; });
+  document.getElementById('edit-pathstyle').checked = false;
+  document.getElementById('edit-agent').checked = false;
+  document.getElementById('edit-tls').checked = false;
+  state.editProvider = 'AWS';
+  state.editAuth = 'password';
   document.getElementById('edit-name').disabled = false;
   document.getElementById('edit-name-hint').textContent = name
     ? '这里修改的是界面显示名称，连接标识与已有挂载保持不变。'
@@ -3230,7 +3624,33 @@ const CONNECTION_TYPES = [
   { value: 's3', label: '其他 S3 兼容' },
   { value: 'webdav', label: 'WebDAV' },
   { value: 'ftpsftp', label: 'FTP / SFTP' },
+  { value: 'azureblob', label: 'Azure Blob' },
+  { value: 'b2', label: 'Backblaze B2' },
+  { value: 'swift', label: 'OpenStack Swift' },
   { value: 'smb', label: '网络共享（SMB / UNC）' },
+];
+
+// S3 服务商预设：只填端点与区域的默认值，用户仍可手动修改。
+const S3_PROVIDERS = [
+  { value: 'AWS', label: 'Amazon S3', endpoint: '', region: 'us-east-1' },
+  { value: 'Minio', label: 'MinIO（自建）', endpoint: 'http://127.0.0.1:9000', region: '' },
+  { value: 'Alibaba', label: '阿里云 OSS', endpoint: 'oss-cn-hangzhou.aliyuncs.com', region: 'cn-hangzhou' },
+  { value: 'TencentCOS', label: '腾讯云 COS', endpoint: 'cos.ap-guangzhou.myqcloud.com', region: 'ap-guangzhou' },
+  { value: 'HuaweiOBS', label: '华为云 OBS', endpoint: 'obs.cn-east-3.myhuaweicloud.com', region: 'cn-east-3' },
+  { value: 'Qiniu', label: '七牛云 Kodo', endpoint: 's3.cn-east-1.qiniucs.com', region: 'cn-east-1' },
+  { value: 'Volcengine', label: '火山引擎 TOS（S3 兼容）', endpoint: 'tos-s3-cn-beijing.volces.com', region: 'cn-beijing', rclone: 'Other' },
+  { value: 'KingsoftCloud', label: '金山云 KS3（S3 兼容）', endpoint: 'ks3-cn-beijing.ksyuncs.com', region: 'cn-beijing', rclone: 'Other' },
+  { value: 'Cloudflare', label: 'Cloudflare R2', endpoint: 'https://<account>.r2.cloudflarestorage.com', region: 'auto' },
+  { value: 'Backblaze', label: 'Backblaze B2（S3 兼容）', endpoint: 'https://s3.us-west-004.backblazeb2.com', region: 'us-west-004', rclone: 'Other' },
+  { value: 'Wasabi', label: 'Wasabi', endpoint: 'https://s3.us-east-1.wasabisys.com', region: 'us-east-1' },
+  { value: 'DigitalOcean', label: 'DigitalOcean Spaces', endpoint: 'https://nyc3.digitaloceanspaces.com', region: 'nyc3' },
+  { value: 'Scaleway', label: 'Scaleway', endpoint: 'https://s3.fr-par.scw.cloud', region: 'fr-par' },
+  { value: 'Linode', label: 'Linode Object Storage', endpoint: 'https://us-east-1.linodeobjects.com', region: 'us-east-1' },
+  { value: 'IDrive', label: 'IDrive e2', endpoint: 'https://s3.us-east-1.idrivee2.com', region: 'us-east-1' },
+  { value: 'Oracle', label: 'Oracle Object Storage', endpoint: 'https://<namespace>.compat.objectstorage.us-ashburn-1.oraclecloud.com', region: 'us-ashburn-1', rclone: 'Other' },
+  { value: 'IBMCOS', label: 'IBM COS', endpoint: 'https://s3.us.cloud-object-storage.appdomain.cloud', region: 'us-standard' },
+  { value: 'Ceph', label: 'Ceph / 自建 S3', endpoint: 'http://127.0.0.1:7480', region: '' },
+  { value: 'Other', label: '自定义 / 其他', endpoint: '', region: '' },
 ];
 
 // 不同类型的输入样例提示：FTP/SFTP 共用一项，按所选协议取提示。
@@ -3241,6 +3661,9 @@ const TYPE_HINTS = {
   webdav: { name: '例如：nextcloud', endpoint: '例如：https://dav.example.com/remote.php/dav', account: '例如：用户名', secret: '密码', region: '' },
   sftp: { name: '例如：build-server', endpoint: '例如：192.168.1.10（默认端口 22）', account: '例如：root', secret: '密码', region: '' },
   ftp: { name: '例如：ftp-server', endpoint: '例如：192.168.1.10（默认端口 21）', account: '例如：ftpuser', secret: '密码', region: '' },
+  azureblob: { name: '例如：azure-backup', endpoint: '可留空，使用 Azure 默认端点', account: '存储账户名', secret: '账户密钥', region: '' },
+  b2: { name: '例如：b2-backup', endpoint: '可留空，使用 B2 默认端点', account: 'Application Key ID / Account ID', secret: 'Application Key', region: '' },
+  swift: { name: '例如：openstack-prod', endpoint: '认证地址，例如 https://auth.example.com/v3', account: '用户名', secret: '密码 / Key', region: '可留空' },
   smb: { name: '', endpoint: '例如：\\\\192.168.1.10\\project', account: '例如：DOMAIN\\user（可留空）', secret: '密码', region: '' },
 };
 
@@ -3263,7 +3686,9 @@ function renderTypeMenu() {
     button.onclick = (e) => {
       e.stopPropagation();
       if (button.disabled) return;
+      const previous = state.editType;
       setEditType(button.dataset.type);
+      if (button.dataset.type === 's3' && previous !== 's3') state.editProvider = 'AWS';
       closeTypeMenu();
       applyEditType();
     };
@@ -3282,13 +3707,47 @@ function closeTypeMenu() {
   if (menu) menu.style.display = 'none';
 }
 
+// renderProviderOptions 填充 S3 服务商预设下拉框。
+function renderProviderOptions(selected) {
+  const select = document.getElementById('edit-provider');
+  if (!select) return;
+  select.innerHTML = S3_PROVIDERS.map((item) => `<option value="${esc(item.value)}">${esc(item.label)}</option>`).join('');
+  select.value = S3_PROVIDERS.some((item) => item.value === selected) ? selected : 'AWS';
+}
+
+// applyProviderPreset 切换服务商时填入端点与区域默认值；force 为 true 时覆盖已有值。
+function applyProviderPreset(provider, force) {
+  const preset = S3_PROVIDERS.find((item) => item.value === provider);
+  if (!preset) return;
+  const previous = S3_PROVIDERS.find((item) => item.value === state.editProvider || item.rclone === state.editProvider);
+  const endpointInput = document.getElementById('edit-endpoint');
+  const regionInput = document.getElementById('edit-region');
+  if (force || !endpointInput.value.trim() || (previous && endpointInput.value.trim() === previous.endpoint)) {
+    endpointInput.value = preset.endpoint || '';
+  }
+  if (force || !regionInput.value.trim() || (previous && regionInput.value.trim() === previous.region)) {
+    regionInput.value = preset.region || '';
+  }
+  state.editProvider = preset.rclone || preset.value;
+  if (force || !state.editing) {
+    const pathStyle = document.getElementById('edit-pathstyle');
+    if (pathStyle) pathStyle.checked = ['Minio', 'Ceph', 'Other'].includes(preset.value);
+  }
+}
+
 // applyEditType 根据连接类型切换字段文案、显隐与样例提示；FTP/SFTP 共用一项。
 function applyEditType() {
   const uiType = state.editType || 'minio';
   const protocol = state.editProtocol === 'ftp' ? 'ftp' : 'sftp';
   const smb = uiType === 'smb';
   const hint = uiType === 'ftpsftp' ? TYPE_HINTS[protocol] : (TYPE_HINTS[uiType] || TYPE_HINTS.minio);
-  const showRegion = uiType === 'minio' || uiType === 'alibaba' || uiType === 's3';
+  const s3 = uiType === 's3' || uiType === 'minio' || uiType === 'alibaba';
+  const showRegion = s3 || uiType === 'swift';
+  const showProvider = uiType === 's3';
+  const showToken = uiType === 's3';
+  const showPathStyle = s3;
+  const showSftp = uiType === 'ftpsftp' && protocol === 'sftp';
+  const showFtp = uiType === 'ftpsftp' && protocol === 'ftp';
   document.getElementById('edit-name-label').style.display = smb ? 'none' : '';
   document.getElementById('edit-name').style.display = smb ? 'none' : '';
   document.getElementById('edit-name-hint').style.display = smb ? 'none' : '';
@@ -3296,15 +3755,31 @@ function applyEditType() {
   document.querySelectorAll('#edit-protocol button').forEach((button) => {
     button.classList.toggle('active', button.dataset.protocol === protocol);
   });
+  document.querySelectorAll('#edit-sftp-auth button').forEach((button) => {
+    button.classList.toggle('active', button.dataset.auth === (state.editAuth || 'password'));
+  });
+  document.getElementById('edit-provider-row').style.display = showProvider ? '' : 'none';
+  document.getElementById('edit-token-row').style.display = showToken ? '' : 'none';
+  document.getElementById('edit-pathstyle-row').style.display = showPathStyle ? 'flex' : 'none';
+  document.getElementById('edit-tenant-row').style.display = uiType === 'swift' ? '' : 'none';
+  document.getElementById('edit-sftp-auth-row').style.display = showSftp ? '' : 'none';
+  document.getElementById('edit-keyfile-row').style.display = showSftp && state.editAuth === 'key' ? '' : 'none';
+  document.getElementById('edit-agent-row').style.display = showSftp ? 'flex' : 'none';
+  document.getElementById('edit-tls-row').style.display = showFtp ? 'flex' : 'none';
   document.getElementById('edit-endpoint-label').textContent = smb
     ? '共享路径（如 \\\\192.168.1.10\\project）'
-    : (uiType === 'ftpsftp' ? '主机地址' : (uiType === 'webdav' ? '服务地址' : '端点 / 主机'));
+    : (uiType === 'ftpsftp' ? '主机地址'
+      : (uiType === 'webdav' ? '服务地址'
+        : (uiType === 'swift' ? '认证地址（Auth URL）'
+          : (uiType === 'azureblob' || uiType === 'b2' ? '端点（可空）' : '端点 / 主机'))));
   document.getElementById('edit-account-label').textContent = smb
     ? '用户名（留空使用当前登录身份）'
-    : ((uiType === 'ftpsftp' || uiType === 'webdav') ? '用户名' : '账号 / Access Key');
-  document.getElementById('edit-secret-label').textContent = (smb || uiType === 'ftpsftp' || uiType === 'webdav')
-    ? '密码'
-    : '密钥（可点击右侧按钮查看）';
+    : (uiType === 'ftpsftp' || uiType === 'webdav' || uiType === 'swift' ? '用户名'
+      : (uiType === 'azureblob' ? '存储账户'
+        : (uiType === 'b2' ? 'Application Key ID / Account ID' : '账号 / Access Key')));
+  document.getElementById('edit-secret-label').textContent = (smb || uiType === 'ftpsftp' || uiType === 'webdav' || uiType === 'swift')
+    ? (showSftp && state.editAuth === 'key' ? '私钥口令（可空）' : '密码')
+    : (uiType === 'azureblob' ? '账户密钥' : (uiType === 'b2' ? 'Application Key' : '密钥（可点击右侧按钮查看）'));
   document.getElementById('edit-region-row').style.display = showRegion ? '' : 'none';
   document.getElementById('edit-mount-head').style.display = smb ? 'none' : '';
   document.getElementById('edit-mount-row').style.display = smb ? 'none' : '';
@@ -3315,6 +3790,13 @@ function applyEditType() {
   document.getElementById('edit-account').placeholder = hint.account || '';
   document.getElementById('edit-region').placeholder = hint.region || '';
   document.getElementById('edit-secret').placeholder = hint.secret || '';
+  if (uiType === 's3') {
+    renderProviderOptions(state.editProvider || 'AWS');
+  } else if (uiType === 'minio') {
+    state.editProvider = 'Minio';
+  } else if (uiType === 'alibaba') {
+    state.editProvider = 'Alibaba';
+  }
   if (smb && !state.editing) {
     document.getElementById('edit-title').textContent = '新建网络共享';
   } else {
@@ -3331,14 +3813,23 @@ function readConnectionForm() {
   const typed = document.getElementById('edit-name').value.trim();
   const internal = state.editing || sanitizeRemoteName(typed);
   const uiType = state.editType || 'minio';
+  const protocol = state.editProtocol === 'ftp' ? 'ftp' : 'sftp';
+  const keyAuth = uiType === 'ftpsftp' && protocol === 'sftp' && state.editAuth === 'key';
   return {
     name: internal,
     displayName: typed || internal,
-    type: uiType === 'ftpsftp' ? (state.editProtocol || 'sftp') : uiType,
+    type: uiType === 'ftpsftp' ? protocol : uiType,
     endpoint: document.getElementById('edit-endpoint').value.trim(),
     account: document.getElementById('edit-account').value.trim(),
     secret: document.getElementById('edit-secret').value,
     region: document.getElementById('edit-region').value.trim(),
+    provider: uiType === 'minio' ? 'Minio' : uiType === 'alibaba' ? 'Alibaba' : (state.editProvider || ''),
+    keyFile: keyAuth ? document.getElementById('edit-keyfile').value.trim() : '',
+    keyUseAgent: keyAuth && document.getElementById('edit-agent').checked,
+    useTls: uiType === 'ftpsftp' && protocol === 'ftp' && document.getElementById('edit-tls').checked,
+    pathStyle: (uiType === 's3' || uiType === 'minio') && document.getElementById('edit-pathstyle').checked,
+    sessionToken: uiType === 's3' ? document.getElementById('edit-token').value.trim() : '',
+    tenant: uiType === 'swift' ? document.getElementById('edit-tenant').value.trim() : '',
   };
 }
 
@@ -3476,28 +3967,138 @@ async function pasteInto() {
   catch (err) { notify('粘贴失败：' + err, true); }
 }
 
-document.addEventListener('keydown', (e) => {
-  const tag = (e.target && e.target.tagName) || '';
-  if (tag === 'INPUT' || tag === 'TEXTAREA') return;
-  if ((e.key === 'Backspace' || e.key === 'Escape') && state.active && state.path) {
-    e.preventDefault();
-    goUp();
+// ===== 键盘操作：焦点行、打开、删除、重命名与常用快捷键 =====
+function visibleRows() {
+  return Array.from(document.querySelectorAll('#entries tr.row'));
+}
+
+function focusedRow() {
+  const rows = visibleRows();
+  return rows.find((row) => row.dataset.name === state.focused
+    || row.dataset.selectKey === state.focused
+    || row.dataset.full === state.focused) || null;
+}
+
+function moveFocus(delta) {
+  const rows = visibleRows();
+  if (!rows.length) return;
+  let index = rows.indexOf(focusedRow());
+  if (index < 0) index = delta > 0 ? -1 : rows.length;
+  index = Math.max(0, Math.min(rows.length - 1, index + delta));
+  const row = rows[index];
+  const key = row.dataset.full || row.dataset.name;
+  setFocusedRow(key, document.getElementById('entries'));
+  row.scrollIntoView({ block: 'nearest' });
+}
+
+function openFocusedRow() {
+  const row = focusedRow();
+  if (!row) return;
+  if (state.view === 'local') {
+    if (row.dataset.dir === 'true') loadLocalView(row.dataset.full);
+    else api().OpenFolder(row.dataset.full).catch((err) => notify('打开失败：' + err, true));
     return;
   }
+  openEntry(row.dataset.name, row.dataset.dir === 'true');
+}
+
+function deleteFocusedOrSelection() {
+  if (state.view === 'local') {
+    if (state.localMulti.size) { deleteLocalPaths(Array.from(state.localMulti)); return; }
+    const row = focusedRow();
+    if (row) deleteLocalPaths([row.dataset.full]);
+    return;
+  }
+  if (state.multi.size) { deleteRemoteSelection(); return; }
+  const row = focusedRow();
+  if (row) deleteEntry(row.dataset.name, row.dataset.dir === 'true');
+}
+
+function renameFocusedRow() {
+  if (state.view !== 'remote') return;
+  const row = focusedRow();
+  if (row) renameEntry(row.dataset.name, row.dataset.dir === 'true');
+}
+
+function previewFocusedRow() {
+  if (state.view === 'local') { openFocusedRow(); return; }
+  const row = focusedRow();
+  if (!row) return;
+  if (row.dataset.dir === 'true') openEntry(row.dataset.name, true);
+  else previewEntry(searchEntryRemotePath(row.dataset.name));
+}
+
+function selectAllVisible() {
+  const host = document.getElementById('entries');
+  const rows = visibleRows();
+  if (state.view === 'local') {
+    rows.forEach((row) => state.localMulti.add(row.dataset.full));
+    syncCheckboxes(host, state.localMulti, 'local-select-all');
+    return;
+  }
+  rows.forEach((row) => state.multi.add(row.dataset.name));
+  syncCheckboxes(host, state.multi, 'select-all');
+  updateFooter(`已选 ${state.multi.size} 项`);
+}
+
+function focusFilterInput() {
+  const input = document.getElementById('filter-input');
+  if (!input) return;
+  input.focus();
+  input.select();
+}
+
+function focusPathEditor() {
+  const pathbar = document.querySelector('.pathbar');
+  if (pathbar) pathbar.click();
+}
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && menuEl) { hideMenu(); e.preventDefault(); return; }
+  if (e.key === 'F1') { e.preventDefault(); document.getElementById('shortcuts-dialog').showModal(); return; }
+  const openDialog = document.querySelector('dialog[open]');
+  if (openDialog) return;
+  const tag = (e.target && e.target.tagName) || '';
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   const ctrl = e.ctrlKey || e.metaKey;
-  if (!ctrl) return;
-  const key = e.key.toLowerCase();
-  if (key === 'c' && state.active && state.view === 'remote') {
-    const selection = window.getSelection();
-    const hasText = selection && !selection.isCollapsed && String(selection).trim().length > 0;
-    // 正在复制状态栏/路径文字、或没有任何文件被选中时，不拦截 Ctrl+C，交给浏览器复制文本。
-    if (hasText) return;
-    if (!state.multi.size && !state.selected) return;
-    e.preventDefault();
-    copySelected();
-  } else if (key === 'v' && state.active && state.view === 'remote') {
-    e.preventDefault();
-    pasteInto();
+  const key = String(e.key || '').toLowerCase();
+  if (ctrl) {
+    if (key === 'c' && state.active && state.view === 'remote') {
+      const selection = window.getSelection();
+      const hasText = selection && !selection.isCollapsed && String(selection).trim().length > 0;
+      if (hasText) return;
+      if (!state.multi.size && !state.selected) return;
+      e.preventDefault();
+      copySelected();
+      return;
+    }
+    if (key === 'v' && state.active && state.view === 'remote') { e.preventDefault(); pasteInto(); return; }
+    if (key === 'a') { e.preventDefault(); selectAllVisible(); return; }
+    if (key === 'f') { e.preventDefault(); focusFilterInput(); return; }
+    if (key === 'l') { e.preventDefault(); focusPathEditor(); return; }
+    if (key === 'n' && e.shiftKey) { e.preventDefault(); if (state.active) createDir(); return; }
+    if (key === 'r') { e.preventDefault(); refreshCurrentView(); return; }
+    return;
+  }
+  if (e.key === 'F5') { e.preventDefault(); refreshCurrentView(); return; }
+  if (e.key === 'ArrowDown') { e.preventDefault(); moveFocus(1); return; }
+  if (e.key === 'ArrowUp') { e.preventDefault(); moveFocus(-1); return; }
+  if (e.key === 'Enter') { e.preventDefault(); openFocusedRow(); return; }
+  if (e.key === ' ') { e.preventDefault(); previewFocusedRow(); return; }
+  if (e.key === 'F2') { e.preventDefault(); renameFocusedRow(); return; }
+  if (e.key === 'Delete') { e.preventDefault(); deleteFocusedOrSelection(); return; }
+  if (e.key === 'Backspace') {
+    if (state.view === 'local') { e.preventDefault(); localViewUp(); }
+    else if (state.active && state.path) { e.preventDefault(); goUp(); }
+    return;
+  }
+  if (e.key === 'Escape') {
+    if (state.search.active) { clearFilter(); renderEntries(); return; }
+    state.focused = '';
+    state.selected = null;
+    state.multi.clear();
+    state.localMulti.clear();
+    renderEntries();
   }
 });
 
@@ -3511,6 +4112,179 @@ function askInput(title, value) {
     input.focus();
     dialog.addEventListener('close', () => resolve(input.value.trim()), { once: true });
   });
+}
+
+// credentials unlock and master password
+let unlockResolve = null;
+
+function showUnlockDialog() {
+  return new Promise((resolve) => {
+    unlockResolve = resolve;
+    const dialog = document.getElementById('vault-unlock-dialog');
+    const input = document.getElementById('vault-unlock-password');
+    input.value = '';
+    document.getElementById('vault-unlock-error').textContent = '';
+    if (!dialog.open) dialog.showModal();
+    setTimeout(() => input.focus(), 30);
+  });
+}
+
+function finishUnlockDialog(ok) {
+  const resolve = unlockResolve;
+  unlockResolve = null;
+  const dialog = document.getElementById('vault-unlock-dialog');
+  if (dialog.open) dialog.close();
+  if (resolve) resolve(!!ok);
+}
+
+async function submitUnlockDialog() {
+  const input = document.getElementById('vault-unlock-password');
+  const error = document.getElementById('vault-unlock-error');
+  const password = input.value;
+  if (!password) { error.textContent = '请输入主密码'; return; }
+  error.textContent = '';
+  try {
+    await api().UnlockCredentials(password);
+    state.vault = await api().GetVaultStatus();
+    finishUnlockDialog(true);
+    await refresh();
+    await initLocal();
+    startSpeedPoll();
+    notify('凭据已解锁');
+  } catch (err) {
+    error.textContent = String(err);
+    input.select();
+  }
+}
+
+let passwordResolve = null;
+let passwordSubmit = null;
+
+function askPasswords(title, hint, fields) {
+  return new Promise((resolve) => {
+    passwordResolve = resolve;
+    document.getElementById('password-title').textContent = title;
+    document.getElementById('password-hint').textContent = hint || '';
+    document.getElementById('password-error').textContent = '';
+    const host = document.getElementById('password-fields');
+    host.innerHTML = fields.map((field) => `<label>${esc(field.label)}</label><input data-field="${esc(field.name)}" type="password" />`).join('');
+    passwordSubmit = () => {
+      const result = {};
+      host.querySelectorAll('input[data-field]').forEach((input) => { result[input.dataset.field] = input.value; });
+      return result;
+    };
+    document.getElementById('password-dialog').showModal();
+    const first = host.querySelector('input');
+    if (first) setTimeout(() => first.focus(), 30);
+  });
+}
+
+function finishPasswordDialog(value) {
+  const resolve = passwordResolve;
+  passwordResolve = null;
+  passwordSubmit = null;
+  const dialog = document.getElementById('password-dialog');
+  if (dialog.open) dialog.close();
+  if (resolve) resolve(value);
+}
+
+function submitPasswordDialog() {
+  if (!passwordSubmit) return;
+  const value = passwordSubmit();
+  const error = document.getElementById('password-error');
+  const values = Object.values(value);
+  if (values.some((item) => !String(item || '').trim())) { error.textContent = '请填写全部字段'; return; }
+  if (value.confirm !== undefined && value.password !== value.confirm) { error.textContent = '两次输入的主密码不一致'; return; }
+  finishPasswordDialog(value);
+}
+
+async function refreshVaultState() {
+  try {
+    state.vault = await api().GetVaultStatus();
+  } catch (err) { return; }
+  const label = document.getElementById('set-vault-state');
+  if (label) {
+    label.textContent = state.vault.passwordEnabled
+      ? '连接配置已使用主密码保护；打开程序或关闭主密码时需要输入主密码。'
+      : '连接配置默认使用 Windows DPAPI 加密，当前 Windows 用户可自动解锁。';
+  }
+  const enable = document.getElementById('set-master-enable');
+  const change = document.getElementById('set-master-change');
+  const disable = document.getElementById('set-master-disable');
+  if (enable) enable.disabled = !!state.vault.passwordEnabled;
+  if (change) change.disabled = !state.vault.passwordEnabled;
+  if (disable) disable.disabled = !state.vault.passwordEnabled;
+}
+
+async function enableMasterPassword() {
+  const value = await askPasswords('启用主密码', '主密码至少 6 位；忘记后只能删除 vault.json 并重新添加连接。', [
+    { name: 'password', label: '主密码' },
+    { name: 'confirm', label: '确认主密码' },
+  ]);
+  if (!value) return;
+  try {
+    await api().EnableMasterPassword(value.password);
+    await refreshVaultState();
+    notify('主密码已启用');
+  } catch (err) { notify('启用失败：' + err, true); }
+}
+
+async function changeMasterPassword() {
+  const value = await askPasswords('修改主密码', '需要先验证当前主密码。', [
+    { name: 'old', label: '当前主密码' },
+    { name: 'password', label: '新主密码（至少 6 位）' },
+    { name: 'confirm', label: '确认新主密码' },
+  ]);
+  if (!value) return;
+  try {
+    await api().ChangeMasterPassword(value.old, value.password);
+    await refreshVaultState();
+    notify('主密码已修改');
+  } catch (err) { notify('修改失败：' + err, true); }
+}
+
+async function disableMasterPassword() {
+  const value = await askPasswords('关闭主密码', '关闭后将恢复为当前 Windows 用户自动解锁。', [
+    { name: 'password', label: '当前主密码' },
+  ]);
+  if (!value) return;
+  try {
+    await api().DisableMasterPassword(value.password);
+    await refreshVaultState();
+    notify('主密码已关闭');
+  } catch (err) { notify('关闭失败：' + err, true); }
+}
+
+// 凭据查看与复制：后端解密后只返回给当前界面，不写入日志。
+let credentialsState = null;
+
+async function showCredentials(name) {
+  try {
+    const def = await api().GetConnection(name);
+    credentialsState = { name, account: def.account || '', secret: def.secret || '' };
+    document.getElementById('credentials-body').innerHTML = `
+      <p>连接：${esc(connLabel(name))}</p>
+      <p>账号：${esc(credentialsState.account || '（空）')}</p>
+      <p>密钥：<span id="credentials-secret" data-shown="0">••••••••</span>
+        <button id="credentials-toggle" class="inline-btn">显示</button></p>
+      <p class="hint">密钥为当前连接配置中的明文值，复制后请及时清理剪贴板。</p>`;
+    document.getElementById('credentials-toggle').onclick = (e) => {
+      const span = document.getElementById('credentials-secret');
+      const shown = span.dataset.shown === '1';
+      span.dataset.shown = shown ? '0' : '1';
+      span.textContent = shown ? '••••••••' : (credentialsState.secret || '（空）');
+      e.currentTarget.textContent = shown ? '显示' : '隐藏';
+    };
+    document.getElementById('credentials-dialog').showModal();
+  } catch (err) { notify('读取凭据失败：' + err, true); }
+}
+
+function copyCredentialField(field) {
+  if (!credentialsState) return;
+  const value = credentialsState[field] || '';
+  if (!value) { notify('该连接没有可复制的' + (field === 'account' ? '账号' : '密钥'), true); return; }
+  api().SetClipboard(value);
+  notify('已复制' + (field === 'account' ? '账号' : '密钥'));
 }
 
 // ===== 在线预览：图片/文本/PDF/音视频在应用内打开，不支持的类型回退到系统程序 =====
@@ -3653,6 +4427,150 @@ async function showInfo(remotePath) {
   } catch (err) { notify('读取属性失败：' + err, true); }
 }
 
+// ===== 对象元数据、标签、存储类与版本 =====
+let metaState = null;
+
+function addKvRow(hostId, key, value = '') {
+  const host = document.getElementById(hostId);
+  if (!host) return;
+  const row = document.createElement('div');
+  row.className = 'kv-row';
+  row.innerHTML = `<input class="kv-key" placeholder="键" value="${esc(key)}" /><input class="kv-value" placeholder="值" value="${esc(value)}" /><button class="kv-remove" title="移除">${ICONS.close}</button>`;
+  row.querySelector('.kv-remove').onclick = () => row.remove();
+  host.appendChild(row);
+}
+
+function collectKv(hostId) {
+  const result = {};
+  document.querySelectorAll(`#${hostId} .kv-row`).forEach((row) => {
+    const key = row.querySelector('.kv-key').value.trim();
+    if (!key) return;
+    result[key] = row.querySelector('.kv-value').value;
+  });
+  return result;
+}
+
+async function openObjectMeta(remotePath) {
+  try {
+    const meta = await api().GetObjectMeta(remotePath);
+    metaState = { remotePath, meta };
+    document.getElementById('meta-title').textContent = '对象元数据：' + remotePath.split('/').pop();
+    document.getElementById('meta-content-type').value = meta.contentType || '';
+    document.getElementById('meta-cache-control').value = meta.cacheControl || '';
+    document.getElementById('meta-content-disposition').value = meta.contentDisposition || '';
+    document.getElementById('meta-content-encoding').value = meta.contentEncoding || '';
+    document.getElementById('meta-storage-class').value = meta.storageClass || '';
+    document.getElementById('meta-version').value = meta.versionId || '（当前版本）';
+    const metaRows = document.getElementById('meta-rows');
+    const tagRows = document.getElementById('tag-rows');
+    metaRows.innerHTML = '';
+    tagRows.innerHTML = '';
+    Object.entries(meta.metadata || {}).forEach(([key, value]) => addKvRow('meta-rows', key, value));
+    Object.entries(meta.tags || {}).forEach(([key, value]) => addKvRow('tag-rows', key, value));
+    document.getElementById('meta-dialog').showModal();
+  } catch (err) { notify('读取元数据失败：' + err, true); }
+}
+
+async function saveObjectMeta() {
+  if (!metaState) return;
+  const meta = {
+    contentType: document.getElementById('meta-content-type').value.trim(),
+    cacheControl: document.getElementById('meta-cache-control').value.trim(),
+    contentDisposition: document.getElementById('meta-content-disposition').value.trim(),
+    contentEncoding: document.getElementById('meta-content-encoding').value.trim(),
+    storageClass: document.getElementById('meta-storage-class').value,
+    versionId: metaState.meta.versionId || '',
+    etag: metaState.meta.etag || '',
+    metadata: collectKv('meta-rows'),
+    tags: collectKv('tag-rows'),
+  };
+  setStatus('正在保存对象元数据…');
+  try {
+    await api().PutObjectMeta(metaState.remotePath, meta);
+    document.getElementById('meta-dialog').close();
+    notify('元数据已保存');
+    if (state.search.active) runSearch();
+    else loadEntries();
+  } catch (err) { notify('保存失败：' + err, true); }
+}
+
+async function restoreArchiveObject() {
+  if (!metaState) return;
+  const days = parseInt(await askInput('恢复有效天数（Glacier / Deep Archive）', '1'), 10) || 1;
+  try {
+    await api().RestoreObject(metaState.remotePath, days);
+    notify('已提交恢复请求，归档对象通常需要数分钟到数小时');
+  } catch (err) { notify('恢复失败：' + err, true); }
+}
+
+let versionsState = null;
+
+async function openVersions(bucket, prefix) {
+  if (!bucket) { notify('请先进入一个桶', true); return; }
+  versionsState = { bucket, prefix: prefix || '', enabled: false };
+  document.getElementById('versions-title').textContent = `版本管理：${bucket}${prefix ? ' / ' + prefix : ''}`;
+  document.getElementById('versions-dialog').showModal();
+  await loadVersions();
+}
+
+async function loadVersions() {
+  if (!versionsState || !state.active) return;
+  const { bucket, prefix } = versionsState;
+  const body = document.getElementById('versions-body');
+  const stateLabel = document.getElementById('versions-state');
+  body.innerHTML = '<div class="empty">正在读取版本…</div>';
+  try {
+    const status = await api().GetBucketVersioning(state.active, bucket);
+    versionsState.enabled = status === 'Enabled';
+    stateLabel.textContent = status === 'Enabled' ? '版本控制已启用' : status === 'Suspended' ? '版本控制已暂停' : '版本控制未启用';
+    document.getElementById('versions-toggle').textContent = versionsState.enabled ? '暂停版本控制' : '启用版本控制';
+    const versions = await api().ListVersions(state.active, bucket, prefix);
+    if (!versions || !versions.length) { body.innerHTML = '<div class="empty">没有版本记录</div>'; return; }
+    const rows = versions.map((item, index) => {
+      const actions = [];
+      if (!item.deleteMarker) actions.push(`<button data-restore="${index}" title="恢复为当前版本">${ICONS.refresh}</button>`);
+      actions.push(`<button data-delete="${index}" class="danger-op" title="删除此版本">${ICONS.trash}</button>`);
+      return `<tr class="hrow" data-index="${index}">
+        <td class="hname" title="${esc(item.key)}">${esc(item.key)}${item.isLatest ? ' <span class="badge done">当前</span>' : ''}${item.deleteMarker ? ' <span class="badge error">删除标记</span>' : ''}</td>
+        <td class="hsize">${item.deleteMarker ? '' : fmtSize(item.size)}</td>
+        <td class="htime">${esc(item.lastModified)}</td>
+        <td class="hremote">${esc(item.storageClass || '')}</td>
+        <td class="hops">${actions.join('')}</td>
+      </tr>`;
+    }).join('');
+    body.innerHTML = `<table class="history-table">
+      <colgroup><col style="width:280px"><col style="width:100px"><col style="width:150px"><col style="width:110px"><col style="width:90px"></colgroup>
+      <thead><tr><th>对象</th><th>大小</th><th>时间</th><th>存储类</th><th></th></tr></thead>
+      <tbody>${rows}</tbody></table>`;
+    body.querySelectorAll('tr.hrow').forEach((row) => {
+      const item = versions[Number(row.dataset.index)];
+      const restore = row.querySelector('button[data-restore]');
+      if (restore) restore.onclick = async () => {
+        try { await api().RestoreVersion(state.active, bucket, item.key, item.versionId); notify('已恢复为新的当前版本'); await loadVersions(); }
+        catch (err) { notify('恢复失败：' + err, true); }
+      };
+      const remove = row.querySelector('button[data-delete]');
+      if (remove) remove.onclick = async () => {
+        const result = await showConfirm({ title: '删除版本', text: `${item.key}\n版本：${item.versionId}`, okText: '删除版本' });
+        if (!result.ok) return;
+        try { await api().DeleteVersion(state.active, bucket, item.key, item.versionId); await loadVersions(); notify('版本已删除'); }
+        catch (err) { notify('删除失败：' + err, true); }
+      };
+    });
+  } catch (err) {
+    body.innerHTML = `<div class="empty error">${esc(describeError(err) || err)}</div>`;
+  }
+}
+
+async function toggleBucketVersioning() {
+  if (!versionsState) return;
+  try {
+    await api().SetBucketVersioning(state.active, versionsState.bucket, !versionsState.enabled);
+    notify(versionsState.enabled ? '版本控制已暂停' : '版本控制已启用');
+    await loadVersions();
+  } catch (err) { notify('切换失败：' + err, true); }
+}
+
 // 复制连接地址（端点/共享路径）与含密钥的完整连接配置。
 async function copyConnectionAddress(name) {
   try {
@@ -3697,10 +4615,12 @@ async function copyPath(remotePath, absolute) {
 }
 
 async function copyLink(remotePath) {
+  const raw = await askInput('下载链接有效期（小时，1-168，默认 168）', '168');
+  const hours = Math.min(168, Math.max(1, parseInt(raw, 10) || 168));
   try {
-    const link = await api().Presign(remotePath);
+    const link = await api().PresignWithHours(remotePath, hours);
     api().SetClipboard(link);
-    notify('已复制下载链接（7 天有效）');
+    notify(`已复制下载链接（${hours} 小时有效）`);
   } catch (err) { notify('生成链接失败：' + err, true); }
 }
 
@@ -3714,7 +4634,7 @@ async function createDir() {
   if (!state.active) { notify('请先选择连接', true); return; }
   const name = await askInput('新建目录名称', '');
   if (!name) return;
-  const target = state.active + ':' + (state.path ? state.path + '/' : '') + name;
+  const target = searchEntryRemotePath(name);
   try { await api().Mkdir(target); await loadEntries(); notify('已创建目录'); }
   catch (err) { notify('创建失败：' + err, true); }
 }
@@ -3723,7 +4643,12 @@ async function renameEntry(name) {
   const next = await askInput('新名称', name);
   if (!next || next === name) return;
   const base = state.active + ':' + (state.path ? state.path + '/' : '');
-  try { await api().Move(base + name, base + next); await loadEntries(); notify('已重命名'); }
+  try {
+    await api().Move(base + name, base + next);
+    if (state.search.active) await runSearch();
+    else await loadEntries();
+    notify('已重命名');
+  }
   catch (err) { notify('重命名失败：' + err, true); }
 }
 
@@ -3734,9 +4659,14 @@ async function deleteEntry(name, isDir) {
     okText: '删除',
   });
   if (!result.ok) return;
-  const target = state.active + ':' + (state.path ? state.path + '/' : '') + name;
+  const target = searchEntryRemotePath(name);
   setStatus('正在删除…');
-  try { await api().Delete(target, isDir); await loadEntries(); notify('已删除'); }
+  try {
+    await api().Delete(target, isDir);
+    if (state.search.active) await runSearch();
+    else await loadEntries();
+    notify('已删除');
+  }
   catch (err) { notify('删除失败：' + err, true); }
 }
 
@@ -3812,8 +4742,10 @@ async function applyUpdate() {
 }
 
 // 顶部实时速度：每秒读取一次上传/下载字节增量，没有传输时隐藏。
+let speedTimer = null;
 function startSpeedPoll() {
-  setInterval(async () => {
+  if (speedTimer) return;
+  speedTimer = setInterval(async () => {
     try {
       const stats = await api().TransferStats();
       const element = document.getElementById('speed-indicator');
@@ -3871,15 +4803,15 @@ async function setExpiry(remotePath) {
 async function downloadSelected() {
   if (state.view === 'local') { notify('请先切换到远程页签', true); return; }
   if (!state.active) { notify('请先选择连接', true); return; }
+  const entries = currentSourceEntries();
   const names = [...state.multi].filter((name) => {
-    const entry = state.entries.find((item) => item.name === name);
+    const entry = entries.find((item) => item.name === name);
     return entry && !entry.isDir;
   });
   if (!names.length) { notify('请先选择文件', true); return; }
   const dir = await chooseDownloadDir();
   if (!dir) return;
-  const base = state.active + ':' + (state.path ? state.path + '/' : '');
-  const paths = names.map((name) => base + name);
+  const paths = names.map((name) => searchEntryRemotePath(name));
   setStatus('正在下载 ' + paths.length + ' 个文件…');
   try { const message = await api().DownloadBatch(paths, dir); notify(message + '（' + dir + '）'); }
   catch (err) { notify('下载失败：' + err, true); }
@@ -3888,7 +4820,7 @@ async function downloadSelected() {
 async function downloadEntry(name) {
   const dir = await chooseDownloadDir();
   if (!dir) return;
-  const remotePath = state.active + ':' + (state.path ? state.path + '/' : '') + name;
+  const remotePath = searchEntryRemotePath(name);
   setStatus('正在下载 ' + name + ' …');
   try { const local = await api().Download(remotePath, dir); notify('已下载到 ' + local); }
   catch (err) { setStatus('下载失败：' + err, true); }
@@ -3896,21 +4828,21 @@ async function downloadEntry(name) {
 
 // downloadPathsFor 返回当前操作涉及的远程文件：多选时包含所有选中的文件。
 function downloadPathsFor(name) {
-  const prefix = state.active + ':' + (state.path ? state.path + '/' : '');
+  const entries = currentSourceEntries();
   const picked = state.multi.size > 1 && state.multi.has(name)
     ? Array.from(state.multi).filter((item) => {
-      const entry = state.entries.find((one) => one.name === item);
+      const entry = entries.find((one) => one.name === item);
       return entry && !entry.isDir;
     })
     : [];
-  return (picked.length ? picked : [name]).map((item) => prefix + item);
+  return (picked.length ? picked : [name]).map((item) => searchEntryRemotePath(item));
 }
 
 // ===== 复制到：先选目标连接，再在对话框里选择目录 =====
 // 已打开页签使用它的当前目录，未打开的连接使用根目录。
 function copyTargetList(sourceKind) {
   const targets = [];
-  if (sourceKind === 'remote') {
+  if (String(sourceKind).startsWith('remote')) {
     targets.push({
       kind: 'local',
       label: '此电脑',
@@ -3943,7 +4875,7 @@ function copyTargetItems(source) {
 
 function remoteCopySource(name, isDir) {
   if (isDir) {
-    const path = state.active + ':' + (state.path ? state.path + '/' : '') + name;
+    const path = searchEntryRemotePath(name);
     return { kind: 'remoteDir', paths: [path], title: name };
   }
   const paths = downloadPathsFor(name);
@@ -3964,6 +4896,68 @@ function localSelectionSource() {
   if (!picked.length) return null;
   const name = picked.length > 1 ? `${picked.length} 个项目` : (picked[0].split(/[\\/]/).filter(Boolean).pop() || picked[0]);
   return { kind: 'local', paths: picked, title: name };
+}
+
+// currentSourceEntries 返回当前列表实际展示的条目（普通目录或递归搜索结果）。
+function currentSourceEntries() {
+  return state.search.active ? state.search.results : state.entries;
+}
+
+// remoteSelectionSource 返回远程多选的操作来源。
+function remoteSelectionSource() {
+  const entries = currentSourceEntries();
+  const picked = Array.from(state.multi);
+  if (!picked.length) return null;
+  const paths = picked.map((name) => searchEntryRemotePath(name));
+  const items = picked.map((name) => {
+    const entry = entries.find((item) => item.name === name);
+    return { path: searchEntryRemotePath(name), isDir: !!(entry && entry.isDir), name };
+  });
+  return {
+    kind: items.some((item) => item.isDir) ? 'remoteMixed' : 'remoteFile',
+    paths,
+    items,
+    title: picked.length > 1 ? `${picked.length} 个项目` : picked[0],
+  };
+}
+
+function updateRemoteActions() {
+  const bar = document.getElementById('remote-actions');
+  if (!bar) return;
+  const count = state.view === 'remote' && state.active ? state.multi.size : 0;
+  bar.style.display = count ? 'flex' : 'none';
+  const label = document.getElementById('remote-selected-count');
+  if (label) label.textContent = count ? `已选 ${count} 项` : '';
+}
+
+async function deleteRemoteSelection() {
+  const entries = currentSourceEntries();
+  const picked = Array.from(state.multi);
+  if (!picked.length) { notify('请先选择要删除的项', true); return; }
+  const items = picked.map((name) => {
+    const entry = entries.find((item) => item.name === name);
+    return { path: searchEntryRemotePath(name), isDir: !!(entry && entry.isDir), name };
+  });
+  const text = items.length <= 6
+    ? items.map((item) => (item.isDir ? '[目录] ' : '') + item.name).join('\n')
+    : `选中的 ${items.length} 项`;
+  const result = await showConfirm({
+    title: '批量删除',
+    text: `${text}\n\n远程文件会永久删除，目录会递归删除。`,
+    okText: '删除',
+  });
+  if (!result.ok) return;
+  setStatus(`正在删除 ${items.length} 项…`);
+  try {
+    const message = await api().DeleteMany(items.map((item) => ({ path: item.path, isDir: item.isDir })));
+    state.multi.clear();
+    state.selected = null;
+    if (state.search.active) await runSearch();
+    else await loadEntries();
+    notify(message);
+  } catch (err) {
+    notify('删除失败：' + err, true);
+  }
 }
 
 function updateLocalActions() {
@@ -4148,6 +5142,7 @@ async function performCopy(source, target, path) {
   const label = target.kind === 'local' ? path : `${target.name}:${path || '/'}`;
   if (target.kind === 'local') {
     if (source.kind === 'remoteFile') { await copyRemotePathsToLocal(source.paths, path); return; }
+    if (source.kind === 'remoteMixed') { await copyRemoteMixedToLocal(source.items || source.paths.map((p) => ({ path: p, isDir: false })), path); return; }
     if (source.kind === 'remoteDir') {
       // 保留目录本身的名字：复制文件夹到 D:\x 时落到 D:\x\<文件夹名>。
       const name = source.paths[0].split('/').filter(Boolean).pop() || 'folder';
@@ -4165,6 +5160,7 @@ async function performCopy(source, target, path) {
   }
   const remoteDir = target.name + ':' + path;
   if (source.kind === 'remoteFile') { await copyRemotePathsTo(source.paths, remoteDir, label); return; }
+  if (source.kind === 'remoteMixed') { await copyRemoteMixedTo(source.items || source.paths.map((p) => ({ path: p, isDir: false })), remoteDir, label); return; }
   if (source.kind === 'remoteDir') {
     setStatus(`正在复制目录到 ${label} …`);
     try {
@@ -4182,6 +5178,48 @@ function refreshAfterRemoteWrite(dir) {
   if (name === state.active && state.view === 'remote') return loadEntries();
   if (tabCache[name]) cacheOf(name).loaded = false;
   return Promise.resolve();
+}
+
+// copyRemoteMixedToLocal 把选中的文件与目录混合下载到本地目录。
+async function copyRemoteMixedToLocal(items, dir) {
+  setStatus(`正在复制 ${items.length} 个项目到 ${dir} …`);
+  let ok = 0, fail = 0, firstError = '';
+  for (const item of items) {
+    try {
+      if (item.isDir) {
+        const name = item.path.split('/').filter(Boolean).pop() || 'folder';
+        await api().DownloadFolder(item.path, joinLocal(dir, name));
+      } else {
+        await api().Download(item.path, dir);
+      }
+      ok++;
+    } catch (err) {
+      fail++;
+      if (!firstError) firstError = String(err);
+    }
+  }
+  if (state.view === 'local' && state.localView.path === dir) await loadLocalView(dir);
+  const detail = fail && firstError ? '：' + firstError : '';
+  notify(`下载到 ${dir}：成功 ${ok}，失败 ${fail}${detail}`, fail > 0);
+}
+
+// copyRemoteMixedTo 把选中的文件与目录混合复制到远程目录。
+async function copyRemoteMixedTo(items, remoteDir, label) {
+  setStatus(`正在复制 ${items.length} 个项目到 ${label} …`);
+  let ok = 0, fail = 0, firstError = '';
+  for (const item of items) {
+    try {
+      if (item.isDir) await api().CopyRemoteDir(item.path, remoteDir);
+      else await api().CopyRemote(item.path, remoteDir);
+      ok++;
+    } catch (err) {
+      fail++;
+      if (!firstError) firstError = String(err);
+    }
+  }
+  await refreshAfterRemoteWrite(remoteDir);
+  const detail = fail && firstError ? '：' + firstError : '';
+  notify(`复制到 ${label}：成功 ${ok}，失败 ${fail}${detail}`, fail > 0);
 }
 
 // copyRemotePathsTo 把多个远程文件复制到另一个远程目录。
@@ -4471,40 +5509,56 @@ function fmtElapsed(ms) {
   return m > 0 ? `${m} 分 ${s} 秒` : `${s} 秒`;
 }
 
-// refreshDownloadList 把正在下载、失败任务与历史记录合成同一个列表，按时间倒序展示。
+// refreshDownloadList 把运行中的传输任务与历史记录合成一个列表，按时间倒序展示。
 async function refreshDownloadList() {
   let tasks = [];
   let records = [];
   try { tasks = (await api().DownloadTasks()) || []; } catch (err) { /* 任务表不可用时只显示历史 */ }
   try { records = (await api().DownloadHistory()) || []; } catch (err) { /* 历史不可用时只显示任务 */ }
-  // 已完成任务已由后端写入历史记录，这里只保留运行中与失败的任务，避免重复。
+  // 运行中、失败与已取消的任务保留操作按钮；完成记录来自历史，避免重复。
   const pending = tasks.filter((task) => task.status !== 'done');
-  const running = pending.filter((task) => task.status === 'running');
-  document.getElementById('task-count').textContent = running.length ? `正在下载 ${running.length} 个` : '';
+  const running = pending.filter((task) => task.status === 'running' || task.status === 'canceling');
+  document.getElementById('task-count').textContent = running.length ? `正在传输 ${running.length} 个` : '';
+  const kindLabel = (kind) => {
+    switch (kind) {
+      case 'upload': return '上传';
+      case 'copy': return '复制';
+      case 'copyDir': return '复制目录';
+      case 'downloadDir': return '下载目录';
+      case 'uploadDir': return '上传目录';
+      default: return '下载';
+    }
+  };
   const items = [
     ...pending.map((task) => ({
       time: task.started,
       name: task.name,
+      kind: task.kind,
       percent: task.total > 0 ? Math.min(100, Math.round((task.done / task.total) * 100)) : 0,
       status: task.status,
-      size: task.status === 'running' ? `${fmtSize(task.done)} / ${fmtSize(task.total)}` : fmtSize(task.total),
+      size: task.status === 'running' || task.status === 'canceling'
+        ? `${fmtSize(task.done)} / ${fmtSize(task.total)}`
+        : fmtSize(task.total),
       speed: task.status === 'running' ? `${fmtSize(task.speed)}/s` : '',
       elapsed: task.status === 'running' ? '已用 ' + fmtElapsed(task.elapsedMs) : (task.elapsedMs ? '耗时 ' + fmtElapsed(task.elapsedMs) : ''),
       error: task.error || '',
-      remote: task.path || '',
-      localPath: task.localPath || '',
+      remote: task.direction === 'up' ? (task.target || '') : (task.source || ''),
+      localPath: task.direction === 'up' ? (task.source || '') : (task.target || ''),
+      taskId: task.id,
     })),
-    ...records.map((record) => ({
+    ...records.filter((record) => (record.status || 'done') !== 'error').map((record) => ({
       time: record.time,
       name: record.name,
+      kind: record.kind || 'download',
       percent: 100,
       status: 'done',
       size: record.size ? fmtSize(record.size) : '目录',
       speed: '',
       elapsed: '',
       error: '',
-      remote: record.path || '',
-      localPath: record.localPath || '',
+      remote: record.source || record.path || '',
+      localPath: record.target || record.localPath || '',
+      record: true,
     })),
   ];
   items.sort((left, right) => String(right.time).localeCompare(String(left.time)));
@@ -4513,47 +5567,79 @@ async function refreshDownloadList() {
   const host = document.getElementById('download-list');
   if (!items.length) { host.innerHTML = '<div class="empty">还没有传输记录</div>'; return running.length; }
   const rows = items.map((item, index) => {
-    const status = item.status === 'running'
-      ? `下载中 ${item.percent}%`
-      : item.status === 'error' ? '失败' : '已完成';
-    const badgeClass = item.status === 'running' ? '' : item.status === 'error' ? ' error' : ' done';
-    const bar = item.status === 'running'
+    let status = '已完成';
+    if (item.status === 'running') status = `${kindLabel(item.kind)}中 ${item.percent}%`;
+    else if (item.status === 'canceling') status = '取消中…';
+    else if (item.status === 'canceled') status = '已取消';
+    else if (item.status === 'error') status = '失败';
+    const badgeClass = item.status === 'running' ? '' : item.status === 'error' ? ' error' : item.status === 'canceled' ? ' error' : ' done';
+    const bar = item.status === 'running' || item.status === 'canceling'
       ? `<div class="hbar"><div class="hfill" style="width:${item.percent}%"></div></div>`
       : '';
     const detail = [item.speed, item.elapsed].filter(Boolean).join(' · ');
     const error = item.error ? `<div class="herr" title="${esc(item.error)}">${esc(item.error)}</div>` : '';
-    return `<tr class="hrow" data-path="${esc(item.localPath)}" data-remote="${esc(item.remote)}">
+    const actions = [];
+    if (item.taskId && (item.status === 'running' || item.status === 'canceling')) {
+      actions.push(`<button data-cancel="${esc(item.taskId)}" title="取消任务">${ICONS.close}</button>`);
+    }
+    if (item.taskId && (item.status === 'error' || item.status === 'canceled')) {
+      actions.push(`<button data-retry="${esc(item.taskId)}" title="重试">${ICONS.refresh}</button>`);
+    }
+    actions.push(`<button data-open="1" title="在连接中打开并定位">${ICONS.pin}</button>`);
+    if (item.record) actions.push(`<button data-del="1" class="danger-op" title="删除记录">${ICONS.trash}</button>`);
+    return `<tr class="hrow" data-path="${esc(item.localPath)}" data-remote="${esc(item.remote)}" data-task="${esc(item.taskId || '')}" data-record="${item.record ? '1' : ''}">
       <td class="hname" title="${esc(item.remote || item.name)}">${esc(item.name)}${bar}${error}</td>
-      <td class="hstatus"><span class="badge${badgeClass}">${status}</span></td>
+      <td class="hkind">${esc(kindLabel(item.kind))}</td>
+      <td class="hstatus"><span class="badge${badgeClass}">${esc(status)}</span></td>
       <td class="hsize">${esc(item.size)}${detail ? `<div class="hdetail">${esc(detail)}</div>` : ''}</td>
       <td class="htime">${esc(item.time)}</td>
       <td class="hremote" title="${esc(item.remote)}">${esc(item.remote)}</td>
-      <td class="hpath" title="${esc(item.localPath)}">${esc(item.localPath)}</td>
-      <td class="hops"><button id="transfer-open-${index}" data-open="1" title="在连接中打开并定位">${ICONS.pin}</button><button id="transfer-del-${index}" data-del="1" class="danger-op" title="删除记录">${ICONS.trash}</button></td>
+      <td class="hops">${actions.join('')}</td>
     </tr>`;
   }).join('');
   host.innerHTML = `<table class="history-table">
-    <colgroup><col style="width:170px"><col style="width:70px"><col style="width:130px"><col style="width:120px"><col style="width:200px"><col style="width:200px"><col style="width:62px"></colgroup>
-    <thead><tr><th>名称</th><th>状态</th><th>大小 / 速度</th><th>时间</th><th>连接位置</th><th>本地路径</th><th></th></tr></thead>
+    <colgroup><col style="width:170px"><col style="width:64px"><col style="width:96px"><col style="width:130px"><col style="width:120px"><col style="width:220px"><col style="width:96px"></colgroup>
+    <thead><tr><th>名称</th><th>类型</th><th>状态</th><th>大小 / 速度</th><th>时间</th><th>连接位置</th><th></th></tr></thead>
     <tbody>${rows}</tbody></table>`;
   host.querySelectorAll('.hrow').forEach((node) => {
     const path = node.dataset.path;
     const remote = node.dataset.remote;
+    const taskId = node.dataset.task;
     const open = node.querySelector('button[data-open]');
     if (open) open.onclick = (e) => { e.stopPropagation(); openTransferInConnection(remote); };
+    const cancel = node.querySelector('button[data-cancel]');
+    if (cancel) cancel.onclick = async (e) => {
+      e.stopPropagation();
+      try { await api().CancelTransferTask(taskId); await refreshDownloadList(); }
+      catch (err) { notify('取消失败：' + err, true); }
+    };
+    const retry = node.querySelector('button[data-retry]');
+    if (retry) retry.onclick = async (e) => {
+      e.stopPropagation();
+      try { await api().RetryTransferTask(taskId); notify('已重新开始传输'); await refreshDownloadList(); }
+      catch (err) { notify('重试失败：' + err, true); }
+    };
     const remove = node.querySelector('button[data-del]');
     if (remove) remove.onclick = async (e) => { e.stopPropagation(); await deleteDownloadRecord(path); };
     node.ondblclick = () => (remote ? openTransferInConnection(remote) : openDownloadLocation(path));
     node.oncontextmenu = (e) => {
       e.preventDefault();
-      showMenu(e.clientX, e.clientY, [
-        ...(remote ? [{ label: '在连接中打开并定位', action: () => openTransferInConnection(remote) }] : []),
-        { label: '在资源管理器中定位', action: () => openDownloadLocation(path) },
-        ...(remote ? [{ label: '复制远程路径', action: () => { api().SetClipboard(remote); notify('已复制：' + remote); } }] : []),
-        ...(path ? [{ label: '复制本地路径', action: () => { api().SetClipboard(path); notify('已复制：' + path); } }] : []),
-        { separator: true },
-        ...(path ? [{ label: '删除记录…', danger: true, action: () => deleteDownloadRecord(path) }] : []),
-      ]);
+      const items = [];
+      if (taskId && (node.querySelector('button[data-cancel]'))) {
+        items.push({ label: '取消任务', danger: true, action: async () => { await api().CancelTransferTask(taskId); await refreshDownloadList(); } });
+      }
+      if (taskId && (node.querySelector('button[data-retry]'))) {
+        items.push({ label: '重试任务', action: async () => { await api().RetryTransferTask(taskId); await refreshDownloadList(); } });
+      }
+      if (remote) items.push({ label: '在连接中打开并定位', action: () => openTransferInConnection(remote) });
+      if (path) items.push({ label: '在资源管理器中定位', action: () => openDownloadLocation(path) });
+      if (remote) items.push({ label: '复制远程路径', action: () => { api().SetClipboard(remote); notify('已复制：' + remote); } });
+      if (path) items.push({ label: '复制本地路径', action: () => { api().SetClipboard(path); notify('已复制：' + path); } });
+      if (node.dataset.record === '1') {
+        items.push({ separator: true });
+        items.push({ label: '删除记录…', danger: true, action: () => deleteDownloadRecord(path) });
+      }
+      showMenu(e.clientX, e.clientY, items);
     };
   });
   return running.length;
@@ -4590,14 +5676,15 @@ function openTransferInConnection(remotePath) {
   renderTabs();
 }
 
-// 删除传输记录，可勾选同时删除本地文件。
+// 删除传输记录；只有本地文件路径才提供“同时删除本地文件”选项。
 async function deleteDownloadRecord(path) {
   if (!path) return;
+  const isLocal = /^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\');
   const result = await showConfirm({
     title: '删除传输记录',
     text: path,
     okText: '删除记录',
-    checkboxLabel: '同时删除本地文件',
+    checkboxLabel: isLocal ? '同时删除本地文件' : '',
   });
   if (!result.ok) return;
   try {
@@ -4670,9 +5757,12 @@ async function openSettings() {
   document.getElementById('set-download-dir').value = s.downloadDirectory || '';
   document.getElementById('set-drag-mode').value = s.dragMode || 'shell';
   document.getElementById('set-auto-update').checked = s.autoUpdate !== false;
+  document.getElementById('set-notifications').checked = s.notifications !== false;
+  document.getElementById('set-retries').value = s.transferRetries ?? 0;
   document.getElementById('set-update-state').textContent = '';
   document.getElementById('settings-dialog').showModal();
   refreshUpdateState();
+  refreshVaultState();
 }
 
 async function exportBundle() {
@@ -4716,6 +5806,8 @@ async function saveSettings(closeAfter = false) {
     downloadDirectory: document.getElementById('set-download-dir').value.trim(),
     dragMode: document.getElementById('set-drag-mode').value,
     autoUpdate: document.getElementById('set-auto-update').checked,
+    notifications: document.getElementById('set-notifications').checked,
+    transferRetries: Math.min(5, Math.max(0, parseInt(document.getElementById('set-retries').value, 10) || 0)),
   };
   try {
     await api().SaveSettings(next);

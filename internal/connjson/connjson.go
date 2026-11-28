@@ -13,13 +13,20 @@ import (
 
 // Entry 是一条连接的可迁移信息。
 type Entry struct {
-	Name        string `json:"name"`
-	DisplayName string `json:"displayName"`
-	Type        string `json:"type"`
-	Endpoint    string `json:"endpoint"`
-	Region      string `json:"region"`
-	Account     string `json:"account,omitempty"`
-	Secret      string `json:"secret,omitempty"`
+	Name         string `json:"name"`
+	DisplayName  string `json:"displayName"`
+	Type         string `json:"type"`
+	Endpoint     string `json:"endpoint"`
+	Region       string `json:"region"`
+	Account      string `json:"account,omitempty"`
+	Secret       string `json:"secret,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+	KeyFile      string `json:"keyFile,omitempty"`
+	KeyUseAgent  bool   `json:"keyUseAgent,omitempty"`
+	UseTLS       bool   `json:"useTls,omitempty"`
+	PathStyle    bool   `json:"pathStyle,omitempty"`
+	SessionToken string `json:"sessionToken,omitempty"`
+	Tenant       string `json:"tenant,omitempty"`
 }
 
 // Document 是导出文件的根结构。
@@ -58,13 +65,20 @@ func Export(confPath string, includeSecrets bool, settings *config.Settings) (st
 			Name:        connection.Name,
 			DisplayName: connection.DisplayName,
 			Type:        connection.Type,
-			Endpoint:    first(options, "endpoint", "url", "host"),
+			Endpoint:    first(options, "endpoint", "url", "auth", "host"),
 			Region:      first(options, "region"),
+			Provider:    first(options, "provider"),
 		}
 		if includeSecrets {
-			entry.Account = first(options, "access_key_id", "user")
-			entry.Secret = first(options, "secret_access_key", "pass")
+			entry.Account = first(options, "access_key_id", "user", "account")
+			entry.Secret = first(options, "secret_access_key", "pass", "key")
 		}
+		entry.KeyFile = first(options, "key_file")
+		entry.KeyUseAgent = strings.EqualFold(first(options, "key_use_agent"), "true")
+		entry.UseTLS = strings.EqualFold(first(options, "tls"), "true") || strings.EqualFold(first(options, "explicit_tls"), "true")
+		entry.PathStyle = strings.EqualFold(first(options, "force_path_style"), "true")
+		entry.SessionToken = first(options, "session_token")
+		entry.Tenant = first(options, "tenant")
 		document.Connections = append(document.Connections, entry)
 	}
 	data, err := json.MarshalIndent(document, "", "  ")
@@ -90,7 +104,9 @@ func Import(confPath, path string, applySettings bool) (string, error) {
 	created, updated, skipped := 0, 0, 0
 	var problems []string
 	for _, entry := range document.Connections {
-		if strings.TrimSpace(entry.Name) == "" || strings.TrimSpace(entry.Endpoint) == "" {
+		kind := strings.ToLower(strings.TrimSpace(entry.Type))
+		optionalEndpoint := kind == "azureblob" || kind == "azure" || kind == "b2"
+		if strings.TrimSpace(entry.Name) == "" || (strings.TrimSpace(entry.Endpoint) == "" && !optionalEndpoint) {
 			skipped++
 			continue
 		}
@@ -102,13 +118,20 @@ func Import(confPath, path string, applySettings bool) (string, error) {
 			}
 		}
 		definition := remote.Definition{
-			Name:        entry.Name,
-			DisplayName: entry.DisplayName,
-			Type:        entry.Type,
-			Endpoint:    entry.Endpoint,
-			Region:      entry.Region,
-			Account:     entry.Account,
-			Secret:      entry.Secret,
+			Name:         entry.Name,
+			DisplayName:  entry.DisplayName,
+			Type:         entry.Type,
+			Endpoint:     entry.Endpoint,
+			Region:       entry.Region,
+			Account:      entry.Account,
+			Secret:       entry.Secret,
+			Provider:     entry.Provider,
+			KeyFile:      entry.KeyFile,
+			KeyUseAgent:  entry.KeyUseAgent,
+			UseTLS:       entry.UseTLS,
+			PathStyle:    entry.PathStyle,
+			SessionToken: entry.SessionToken,
+			Tenant:       entry.Tenant,
 		}
 		if err := remote.Save(confPath, definition, exists); err != nil {
 			problems = append(problems, entry.Name+"："+err.Error())

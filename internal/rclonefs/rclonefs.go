@@ -2,21 +2,27 @@ package rclonefs
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 
+	_ "github.com/rclone/rclone/backend/azureblob"
+	_ "github.com/rclone/rclone/backend/b2"
 	_ "github.com/rclone/rclone/backend/ftp"
 	_ "github.com/rclone/rclone/backend/local"
 	_ "github.com/rclone/rclone/backend/s3"
 	_ "github.com/rclone/rclone/backend/sftp"
+	_ "github.com/rclone/rclone/backend/swift"
 	_ "github.com/rclone/rclone/backend/webdav"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configfile"
 	hashpkg "github.com/rclone/rclone/fs/hash"
 	"github.com/rclone/rclone/fs/operations"
+	rwalk "github.com/rclone/rclone/fs/walk"
 )
 
 // Entry 是目录中的一项，供前端展示。
@@ -89,6 +95,121 @@ func List(ctx context.Context, confPath, remote string) ([]Entry, error) {
 			return result[i].IsDir
 		}
 		return result[i].Name < result[j].Name
+	})
+	return result, nil
+}
+
+// SearchOptions 是递归搜索条件；关键字为空时返回错误。
+type SearchOptions struct {
+	Keyword    string   `json:"keyword"`
+	Recursive  bool     `json:"recursive"`
+	Extensions []string `json:"extensions,omitempty"`
+	MinSize    int64    `json:"minSize,omitempty"`
+	MaxSize    int64    `json:"maxSize,omitempty"`
+	Limit      int      `json:"limit,omitempty"`
+}
+
+// SearchEntry 是搜索结果，Path 是相对当前目录的完整路径。
+type SearchEntry struct {
+	Entry
+	Path string `json:"path"`
+}
+
+var errSearchLimit = errors.New("搜索数量已达到上限")
+
+// Search 在当前目录或递归范围内按名称、扩展名与大小筛选条目。
+func Search(ctx context.Context, confPath, remote string, options SearchOptions) ([]SearchEntry, error) {
+	if err := ensureConfig(confPath); err != nil {
+		return nil, err
+	}
+	keyword := strings.ToLower(strings.TrimSpace(options.Keyword))
+	if keyword == "" && len(options.Extensions) == 0 && options.MinSize == 0 && options.MaxSize == 0 {
+		return nil, errors.New("请输入搜索关键字或筛选条件")
+	}
+	limit := options.Limit
+	if limit <= 0 || limit > 2000 {
+		limit = 500
+	}
+	f, err := NewFs(ctx, confPath, remote)
+	if err != nil {
+		return nil, err
+	}
+	result := make([]SearchEntry, 0, 64)
+	extSet := map[string]bool{}
+	for _, ext := range options.Extensions {
+		value := strings.ToLower(strings.TrimSpace(ext))
+		if value == "" {
+			continue
+		}
+		if !strings.HasPrefix(value, ".") {
+			value = "." + value
+		}
+		extSet[value] = true
+	}
+	matches := func(name string, isDir bool, size int64) bool {
+		if keyword != "" && !strings.Contains(strings.ToLower(name), keyword) {
+			return false
+		}
+		if isDir {
+			return keyword != ""
+		}
+		if len(extSet) > 0 && !extSet[strings.ToLower(filepath.Ext(name))] {
+			return false
+		}
+		if options.MinSize > 0 && size < options.MinSize {
+			return false
+		}
+		if options.MaxSize > 0 && size > options.MaxSize {
+			return false
+		}
+		return true
+	}
+	appendEntry := func(entry fs.DirEntry, relative string) bool {
+		_, isDir := entry.(fs.Directory)
+		if !matches(filepath.Base(relative), isDir, entry.Size()) {
+			return true
+		}
+		modTime := ""
+		if !entry.ModTime(ctx).IsZero() {
+			modTime = entry.ModTime(ctx).Format("2006-01-02 15:04:05")
+		}
+		result = append(result, SearchEntry{
+			Entry: Entry{Name: filepath.Base(relative), IsDir: isDir, Size: entry.Size(), ModTime: modTime},
+			Path:  relative,
+		})
+		return len(result) < limit
+	}
+	if !options.Recursive {
+		entries, err := f.List(ctx, "")
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if !appendEntry(entry, entry.Remote()) {
+				break
+			}
+		}
+	} else {
+		err = rwalk.Walk(ctx, f, "", true, -1, func(path string, entries fs.DirEntries, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			for _, entry := range entries {
+				if !appendEntry(entry, entry.Remote()) {
+					return errSearchLimit
+				}
+			}
+			return nil
+		})
+		if err != nil && !errors.Is(err, errSearchLimit) {
+			return nil, err
+		}
+	}
+	sort.SliceStable(result, func(i, j int) bool {
+		if result[i].IsDir != result[j].IsDir {
+			return result[i].IsDir
+		}
+		return result[i].Path < result[j].Path
 	})
 	return result, nil
 }

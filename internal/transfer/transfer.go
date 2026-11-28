@@ -9,18 +9,20 @@ import (
 	"strings"
 	"sync"
 
+	"OssManager/internal/rclonefs"
+	_ "github.com/rclone/rclone/backend/azureblob"
+	_ "github.com/rclone/rclone/backend/b2"
 	_ "github.com/rclone/rclone/backend/ftp"
 	_ "github.com/rclone/rclone/backend/local"
 	_ "github.com/rclone/rclone/backend/s3"
 	_ "github.com/rclone/rclone/backend/sftp"
+	_ "github.com/rclone/rclone/backend/swift"
 	_ "github.com/rclone/rclone/backend/webdav"
 	"github.com/rclone/rclone/fs"
 	"github.com/rclone/rclone/fs/config"
 	"github.com/rclone/rclone/fs/config/configfile"
 	"github.com/rclone/rclone/fs/operations"
 	rsync "github.com/rclone/rclone/fs/sync"
-	"OssManager/internal/rclonefs"
-	rwalk "github.com/rclone/rclone/fs/walk"
 )
 
 var (
@@ -53,47 +55,6 @@ func ensureConfig(path string) error {
 	return nil
 }
 
-// DownloadFolder 递归下载远程目录到本地目录。
-func DownloadFolder(ctx context.Context, confPath, remoteDir, localDir string) error {
-	if err := ensureConfig(confPath); err != nil {
-		return err
-	}
-	if err := os.MkdirAll(localDir, 0o755); err != nil {
-		return err
-	}
-	srcFs, err := rclonefs.NewFs(ctx, confPath, remoteDir)
-	if err != nil {
-		return err
-	}
-	return rwalk.Walk(ctx, srcFs, "", false, -1, func(path string, entries fs.DirEntries, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		for _, entry := range entries {
-			obj, ok := entry.(fs.Object)
-			if !ok {
-				continue
-			}
-			relative := obj.Remote()
-			target := localDir
-			if dir := filepath.Dir(relative); dir != "." {
-				target = filepath.Join(localDir, dir)
-			}
-			if err := os.MkdirAll(target, 0o755); err != nil {
-				return err
-			}
-			dstFs, err := fs.NewFs(ctx, target)
-			if err != nil {
-				return err
-			}
-			if _, err := operations.Copy(ctx, dstFs, nil, filepath.Base(relative), countingObject{Object: obj, counter: &downBytes}); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-}
-
 // splitRemote 把 remote:bucket/dir/file 拆成父目录和文件名。
 // 根目录下的对象形如 remote:file，没有斜杠，需要按连接名后的冒号切分。
 func splitRemote(remotePath string) (string, string) {
@@ -109,28 +70,43 @@ func splitRemote(remotePath string) (string, string) {
 
 // CopyRemote 把远程对象复制到另一个远程目录，支持跨连接复制。
 func CopyRemote(ctx context.Context, confPath, srcPath, dstDir string) (string, error) {
+	task := NewTask(ctx, "copy", baseName(srcPath), srcPath, dstDir)
+	return CopyRemoteTask(task, confPath, srcPath, dstDir)
+}
+
+// CopyRemoteTask 在已登记的任务上执行远程复制。
+func CopyRemoteTask(task *Task, confPath, srcPath, dstDir string) (string, error) {
 	if err := ensureConfig(confPath); err != nil {
+		task.Finish(err)
 		return "", err
 	}
 	parent, name := splitRemote(srcPath)
 	if name == "" {
-		return "", os.ErrInvalid
+		err := os.ErrInvalid
+		task.Finish(err)
+		return "", err
 	}
-	srcFs, err := rclonefs.NewFs(ctx, confPath, parent)
+	srcFs, err := rclonefs.NewFs(task.Context(), confPath, parent)
 	if err != nil {
+		task.Finish(err)
 		return "", err
 	}
-	srcObj, err := srcFs.NewObject(ctx, name)
+	srcObj, err := srcFs.NewObject(task.Context(), name)
 	if err != nil {
+		task.Finish(err)
 		return "", err
 	}
-	dstFs, err := rclonefs.NewFs(ctx, confPath, dstDir)
+	task.SetTotal(srcObj.Size())
+	dstFs, err := rclonefs.NewFs(task.Context(), confPath, dstDir)
 	if err != nil {
+		task.Finish(err)
 		return "", err
 	}
-	if _, err := operations.Copy(ctx, dstFs, nil, name, srcObj); err != nil {
+	if _, err := operations.Copy(task.Context(), dstFs, nil, name, srcObj); err != nil {
+		task.Finish(err)
 		return "", err
 	}
+	task.Finish(nil)
 	return dstDir + "/" + name, nil
 }
 
@@ -164,29 +140,52 @@ func Download(ctx context.Context, confPath, remotePath, localDir string) (strin
 	return filepath.Join(localDir, name), nil
 }
 
-// Upload 把本地文件上传到远程目录。
+// Upload 把本地文件上传到远程目录，并登记传输任务。
 func Upload(ctx context.Context, confPath, localPath, remoteDir string) error {
+	task := NewTask(ctx, "upload", baseName(localPath), localPath, remoteDir)
+	return UploadTask(task, confPath, localPath, remoteDir)
+}
+
+// UploadTask 在已登记的任务上上传单个文件。
+func UploadTask(task *Task, confPath, localPath, remoteDir string) error {
 	if err := ensureConfig(confPath); err != nil {
+		task.Finish(err)
 		return err
 	}
 	if rclonefs.BucketListRoot(confPath, remoteDir) {
-		return fmt.Errorf("S3 连接 %s 的根目录是桶列表，不能直接上传文件，请先进入某个桶再上传", rclonefs.RemoteName(remoteDir))
+		err := fmt.Errorf("S3 连接 %s 的根目录是桶列表，不能直接上传文件，请先进入某个桶再上传", rclonefs.RemoteName(remoteDir))
+		task.Finish(err)
+		return err
 	}
-	srcFs, err := fs.NewFs(ctx, filepath.Dir(localPath))
+	if info, err := os.Stat(localPath); err == nil && !info.IsDir() {
+		task.SetTotal(info.Size())
+	}
+	if err := uploadFile(task, confPath, localPath, remoteDir); err != nil {
+		task.Finish(err)
+		return err
+	}
+	task.Finish(nil)
+	return nil
+}
+
+// uploadFile 是上传的实际执行部分，不负责结束任务，便于目录上传复用同一任务。
+func uploadFile(task *Task, confPath, localPath, remoteDir string) error {
+	srcFs, err := fs.NewFs(task.Context(), filepath.Dir(localPath))
 	if err != nil {
 		return err
 	}
-	srcObj, err := srcFs.NewObject(ctx, filepath.Base(localPath))
+	srcObj, err := srcFs.NewObject(task.Context(), filepath.Base(localPath))
 	if err != nil {
 		return err
 	}
-	dstFs, err := rclonefs.NewFs(ctx, confPath, remoteDir)
+	dstFs, err := rclonefs.NewFs(task.Context(), confPath, remoteDir)
 	if err != nil {
 		return err
 	}
 	activeUploads.Add(1)
 	defer activeUploads.Add(-1)
-	_, err = operations.Copy(ctx, dstFs, nil, filepath.Base(localPath), countingObject{Object: srcObj, counter: &upBytes})
+	wrapped := taskObject{Object: srcObj, task: task, counter: &upBytes}
+	_, err = operations.Copy(task.Context(), dstFs, nil, filepath.Base(localPath), wrapped)
 	return err
 }
 
@@ -198,19 +197,42 @@ func FolderTarget(remoteRoot, localDir string) string {
 
 // UploadFolder 递归上传本地目录，在 remoteRoot 下建同名目录并保留相对结构。
 func UploadFolder(ctx context.Context, confPath, localDir, remoteRoot string) error {
+	task := NewTask(ctx, "uploadDir", baseName(localDir), localDir, remoteRoot)
+	return UploadFolderTask(task, confPath, localDir, remoteRoot)
+}
+
+// UploadFolderTask 在已登记的任务上递归上传本地目录。
+func UploadFolderTask(task *Task, confPath, localDir, remoteRoot string) error {
 	if err := ensureConfig(confPath); err != nil {
+		task.Finish(err)
 		return err
 	}
 	if rclonefs.BucketListRoot(confPath, remoteRoot) {
-		return fmt.Errorf("S3 连接 %s 的根目录是桶列表，不能直接上传文件夹，请先进入某个桶再上传", rclonefs.RemoteName(remoteRoot))
+		err := fmt.Errorf("S3 连接 %s 的根目录是桶列表，不能直接上传文件夹，请先进入某个桶再上传", rclonefs.RemoteName(remoteRoot))
+		task.Finish(err)
+		return err
 	}
 	root := FolderTarget(remoteRoot, localDir)
-	return filepath.WalkDir(localDir, func(path string, entry iofs.DirEntry, err error) error {
+	// 先统计本地目录总大小，让传输中心显示可用的进度。
+	var total int64
+	_ = filepath.WalkDir(localDir, func(path string, entry iofs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() {
+			if info, statErr := entry.Info(); statErr == nil {
+				total += info.Size()
+			}
+		}
+		return nil
+	})
+	task.SetTotal(total)
+	err := filepath.WalkDir(localDir, func(path string, entry iofs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if entry.IsDir() {
 			return nil
+		}
+		if err := task.Context().Err(); err != nil {
+			return err
 		}
 		relative, relErr := filepath.Rel(localDir, path)
 		if relErr != nil {
@@ -221,17 +243,28 @@ func UploadFolder(ctx context.Context, confPath, localDir, remoteRoot string) er
 		if sub != "." && sub != "" {
 			target = strings.TrimSuffix(root, "/") + "/" + sub
 		}
-		return Upload(ctx, confPath, path, target)
+		return uploadFile(task, confPath, path, target)
 	})
+	task.Finish(err)
+	return err
 }
 
 // CopyRemoteDir 把远程目录整体复制到另一个远程目录下（保留目录名），返回目标目录。
 func CopyRemoteDir(ctx context.Context, confPath, srcDir, dstRoot string) (string, error) {
+	task := NewTask(ctx, "copyDir", baseName(srcDir), srcDir, dstRoot)
+	return CopyRemoteDirTask(task, confPath, srcDir, dstRoot)
+}
+
+// CopyRemoteDirTask 在已登记的任务上复制远程目录。
+func CopyRemoteDirTask(task *Task, confPath, srcDir, dstRoot string) (string, error) {
 	if err := ensureConfig(confPath); err != nil {
+		task.Finish(err)
 		return "", err
 	}
 	if rclonefs.BucketListRoot(confPath, dstRoot) {
-		return "", fmt.Errorf("S3 连接 %s 的根目录是桶列表，不能直接复制到根目录，请先进入某个桶", rclonefs.RemoteName(dstRoot))
+		err := fmt.Errorf("S3 连接 %s 的根目录是桶列表，不能直接复制到根目录，请先进入某个桶", rclonefs.RemoteName(dstRoot))
+		task.Finish(err)
+		return "", err
 	}
 	source := strings.TrimRight(strings.TrimSpace(srcDir), "/")
 	name := source
@@ -243,19 +276,25 @@ func CopyRemoteDir(ctx context.Context, confPath, srcDir, dstRoot string) (strin
 	// 连接根目录或桶本身也能整体复制，名称取最后一段。
 	name = strings.TrimSpace(name)
 	if name == "" {
-		return "", fmt.Errorf("请选择要复制的目录")
+		err := fmt.Errorf("请选择要复制的目录")
+		task.Finish(err)
+		return "", err
 	}
 	target := strings.TrimSuffix(strings.TrimSpace(dstRoot), "/") + "/" + name
-	srcFs, err := rclonefs.NewFs(ctx, confPath, source)
+	srcFs, err := rclonefs.NewFs(task.Context(), confPath, source)
 	if err != nil {
+		task.Finish(err)
 		return "", err
 	}
-	dstFs, err := rclonefs.NewFs(ctx, confPath, target)
+	dstFs, err := rclonefs.NewFs(task.Context(), confPath, target)
 	if err != nil {
+		task.Finish(err)
 		return "", err
 	}
-	if err := rsync.CopyDir(ctx, dstFs, srcFs, false); err != nil {
+	if err := rsync.CopyDir(task.Context(), dstFs, srcFs, false); err != nil {
+		task.Finish(err)
 		return "", err
 	}
+	task.Finish(nil)
 	return target, nil
 }

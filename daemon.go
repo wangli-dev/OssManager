@@ -15,6 +15,7 @@ import (
 	"OssManager/internal/config"
 	"OssManager/internal/mount"
 	"OssManager/internal/singleinstance"
+	"OssManager/internal/vault"
 )
 
 // 后台挂载进程：独立于主窗口运行，轮询 mounts.txt 并维护盘符，
@@ -39,6 +40,16 @@ func runMountDaemon() {
 	}
 	rotateLog(filepath.Join(config.DataDir(), "mount-daemon.log"), 2<<20)
 	settings := config.LoadSettings()
+	if err := vault.Init(config.DataDir()); err != nil {
+		daemonLogf("vault init err=%v", err)
+	}
+	if vault.Unlocked() {
+		if err := vault.EnsureConfigEncrypted(settings.RcloneConfig); err != nil {
+			daemonLogf("encrypt config err=%v", err)
+		}
+	} else {
+		daemonLogf("credentials locked: waiting for unlock in main window")
+	}
 	ctx := context.Background()
 	manager := mount.NewManager()
 	lastAttempt := map[string]time.Time{}
@@ -47,6 +58,18 @@ func runMountDaemon() {
 	daemonLogf("start conf=%s", settings.RcloneConfig)
 
 	for {
+		// 启用主密码时，后台进程通过主界面解锁后留下的会话文件获取配置密码。
+		if !vault.Unlocked() {
+			if vault.TrySession() {
+				daemonLogf("credentials unlocked by session")
+				if err := vault.EnsureConfigEncrypted(settings.RcloneConfig); err != nil {
+					daemonLogf("encrypt config err=%v", err)
+				}
+			} else {
+				time.Sleep(2 * time.Second)
+				continue
+			}
+		}
 		records := config.ReadMountRecords()
 		desired := map[string]config.MountRecord{}
 		for _, record := range records {
@@ -101,6 +124,25 @@ func runMountDaemon() {
 				delete(lastProblem, drive)
 			}
 		}
+		// 把当前挂载结果写到状态文件，主界面据此展示失败原因。
+		mounted = manager.List()
+		statuses := make([]mount.Status, 0, len(desired))
+		for drive, record := range desired {
+			volume := record.VolumeName
+			if volume == "" {
+				volume = config.RemoteName(record.Remote)
+			}
+			if _, ok := mounted[drive]; ok {
+				statuses = append(statuses, mount.NewStatus(drive, record.Remote, volume, "mounted", ""))
+			} else if problem, ok := lastProblem[drive]; ok && problem != "" {
+				statuses = append(statuses, mount.NewStatus(drive, record.Remote, volume, "error", problem))
+			} else if mount.DrivePresent(drive) {
+				statuses = append(statuses, mount.NewStatus(drive, record.Remote, volume, "error", "盘符被其他程序占用"))
+			} else {
+				statuses = append(statuses, mount.NewStatus(drive, record.Remote, volume, "pending", ""))
+			}
+		}
+		mount.WriteStatus(statuses)
 		// 没有挂载需求时进程自行退出，避免长期占着 exe。
 		if len(desired) == 0 && len(manager.List()) == 0 {
 			if time.Since(idleSince) > 60*time.Second {

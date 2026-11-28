@@ -1324,3 +1324,47 @@ header .window-controls {
 .win-btn .svg-icon { width: 12px; height: 12px; }
 .win-btn:hover { background: var(--accent-soft); color: var(--text); }
 .win-btn.win-close:hover { background: #e81123; color: #fff; }
+
+/* ===== 1.5.0 新增：搜索、批量操作、凭据与 S3 工具 ===== */
+.type-filter {
+  flex: 0 0 auto;
+  max-width: 108px;
+  padding: 3px 6px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+}
+tr.row.focused { outline: 1px solid color-mix(in srgb, var(--accent) 65%, transparent); outline-offset: -1px; }
+.remote-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 12px;
+}
+.remote-actions span { margin-right: auto; }
+.remote-actions button { padding: 2px 9px; font-size: 12px; }
+.remote-actions button.danger { color: var(--danger); }
+.badge.mount-error { color: var(--danger); font-size: 11px; }
+.history-table .hkind { color: var(--muted); text-align: center; font-size: 12px; }
+.kv-list { display: flex; flex-direction: column; gap: 5px; margin: 6px 0 10px; }
+.kv-row { display: flex; gap: 6px; align-items: center; }
+.kv-row input { flex: 1; min-width: 0; }
+.kv-row .kv-key { flex: 0 0 180px; }
+.kv-remove { border: 0; background: transparent; color: var(--danger); padding: 2px; }
+.inline-btn { padding: 1px 6px; font-size: 12px; margin-left: 6px; }
+.meta { width: 760px; max-width: 94vw; }
+.meta-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; }
+.meta-grid > div { display: flex; flex-direction: column; gap: 3px; }
+.versions { width: 860px; max-width: 96vw; }
+.versions-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.versions-bar #versions-state { flex: 1; }
+.shortcuts p { margin: 6px 0; line-height: 1.9; }
+.shortcuts b { display: inline-block; min-width: 62px; color: var(--accent-text); }
+dialog .footer { margin-top: 14px; }
+#set-vault-state { margin: 2px 0 8px; }

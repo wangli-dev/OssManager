@@ -2,73 +2,146 @@ package transfer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/rclone/rclone/fs"
 	"OssManager/internal/rclonefs"
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/operations"
+	rwalk "github.com/rclone/rclone/fs/walk"
 )
 
-// Task 是一个下载任务的实时状态，供界面展示进度与速度。
+// Task 是一个传输任务的实时状态，供传输中心展示进度、速度与结果。
 type Task struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	Path    string `json:"path"`
-	Local   string `json:"localPath"`
-	Total   int64  `json:"total"`
-	Done    int64  `json:"done"`
-	Speed   int64  `json:"speed"`
-	Status  string `json:"status"`
-	Error   string `json:"error"`
-	Started string `json:"started"`
-	Elapsed int64  `json:"elapsedMs"`
+	ID        string `json:"id"`
+	Kind      string `json:"kind"`
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	Local     string `json:"localPath"`
+	Source    string `json:"source"`
+	Target    string `json:"target"`
+	Direction string `json:"direction"`
+	Total     int64  `json:"total"`
+	Done      int64  `json:"done"`
+	Speed     int64  `json:"speed"`
+	Status    string `json:"status"`
+	Error     string `json:"error"`
+	Started   string `json:"started"`
+	Elapsed   int64  `json:"elapsedMs"`
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	canceled  bool
+	lastTime  time.Time
+	lastDone  int64
+	startedAt time.Time
 }
 
-const maxFinishedTasks = 60
+const maxFinishedTasks = 120
 
 var (
-	taskMu    sync.Mutex
-	taskMap   = map[string]*Task{}
-	taskOrder []string
-	taskSeq   int64
+	taskMu     sync.Mutex
+	taskMap    = map[string]*Task{}
+	taskOrder  []string
+	taskSeq    int64
+	finishHook func(Task)
 )
 
-// NewTask 登记一个新下载任务。
-func NewTask(remotePath, localPath string) *Task {
-	name := remotePath
-	if index := strings.LastIndex(remotePath, "/"); index >= 0 {
-		name = remotePath[index+1:]
+// SetFinishHook 注册任务结束回调，用于写传输记录和发送系统通知。
+func SetFinishHook(hook func(Task)) {
+	taskMu.Lock()
+	finishHook = hook
+	taskMu.Unlock()
+}
+
+// NewTask 登记一个传输任务；kind 为 download/upload/copy/downloadDir/uploadDir/copyDir。
+func NewTask(ctx context.Context, kind, name, source, target string) *Task {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	child, cancel := context.WithCancel(ctx)
+	if name == "" {
+		name = baseName(source)
+	}
+	task := &Task{
+		ID:        "",
+		Kind:      kind,
+		Name:      name,
+		Path:      source,
+		Local:     target,
+		Source:    source,
+		Target:    target,
+		Direction: directionOf(kind),
+		Status:    "running",
+		Started:   time.Now().Format("2006-01-02 15:04:05"),
+		ctx:       child,
+		cancel:    cancel,
+		startedAt: time.Now(),
+		lastTime:  time.Now(),
 	}
 	taskMu.Lock()
-	defer taskMu.Unlock()
 	taskSeq++
-	task := &Task{
-		ID:      fmt.Sprintf("task-%d", taskSeq),
-		Name:    name,
-		Path:    remotePath,
-		Local:   localPath,
-		Status:  "running",
-		Started: time.Now().Format("2006-01-02 15:04:05"),
-	}
+	task.ID = fmt.Sprintf("task-%d", taskSeq)
 	taskMap[task.ID] = task
 	taskOrder = append([]string{task.ID}, taskOrder...)
-	// 只保留最近的已完成任务，避免列表无限增长。
+	// 只保留最近的已完成任务，正在运行的任务始终保留。
 	if len(taskOrder) > maxFinishedTasks {
-		for _, id := range taskOrder[maxFinishedTasks:] {
-			if value, ok := taskMap[id]; ok && value.Status != "running" {
-				delete(taskMap, id)
+		kept := make([]string, 0, len(taskOrder))
+		finished := 0
+		for _, id := range taskOrder {
+			value, ok := taskMap[id]
+			if !ok {
+				continue
 			}
+			if value.Status == "running" || value.Status == "canceling" {
+				kept = append(kept, id)
+				continue
+			}
+			if finished < maxFinishedTasks {
+				kept = append(kept, id)
+				finished++
+				continue
+			}
+			delete(taskMap, id)
 		}
-		if len(taskOrder) > maxFinishedTasks*2 {
-			taskOrder = taskOrder[:maxFinishedTasks*2]
-		}
+		taskOrder = kept
 	}
+	taskMu.Unlock()
 	return task
+}
+
+func directionOf(kind string) string {
+	switch {
+	case strings.Contains(kind, "upload"):
+		return "up"
+	case strings.Contains(kind, "download"):
+		return "down"
+	default:
+		return "remote"
+	}
+}
+
+func baseName(path string) string {
+	value := strings.TrimRight(strings.ReplaceAll(path, "\\", "/"), "/")
+	if index := strings.LastIndex(value, "/"); index >= 0 {
+		return value[index+1:]
+	}
+	return value
+}
+
+// Context 返回任务上下文，取消任务时子操作会尽快退出。
+func (t *Task) Context() context.Context {
+	if t == nil || t.ctx == nil {
+		return context.Background()
+	}
+	return t.ctx
 }
 
 // SetTotal 记录对象总大小。
@@ -78,12 +151,30 @@ func (t *Task) SetTotal(size int64) {
 	taskMu.Unlock()
 }
 
-// AddBytes 累加已传输字节并返回累计值。
+// AddTotal 增加总大小，用于目录传输边统计边更新。
+func (t *Task) AddTotal(size int64) {
+	taskMu.Lock()
+	t.Total += size
+	taskMu.Unlock()
+}
+
+// AddBytes 累加已传输字节并计算瞬时速度。
 func (t *Task) AddBytes(count int64) int64 {
-	downBytes.Add(count)
+	if t == nil || count <= 0 {
+		return 0
+	}
+	down := t.Direction == "down"
+	if down {
+		downBytes.Add(count)
+	}
 	taskMu.Lock()
 	defer taskMu.Unlock()
 	t.Done += count
+	now := time.Now()
+	if elapsed := now.Sub(t.lastTime); elapsed >= 400*time.Millisecond {
+		t.Speed = int64(float64(t.Done-t.lastDone) / elapsed.Seconds())
+		t.lastTime, t.lastDone = now, t.Done
+	}
 	return t.Done
 }
 
@@ -109,28 +200,57 @@ func (t *Task) Restart() {
 	t.Speed = 0
 	t.Status = "running"
 	t.Error = ""
+	t.lastTime = time.Now()
+	t.lastDone = 0
 }
 
-// Finish 标记任务完成或失败。
+// Cancel 请求取消任务；实际状态在操作返回后由 Finish 标记。
+func (t *Task) Cancel() {
+	taskMu.Lock()
+	if t.Status == "running" {
+		t.canceled = true
+		t.Status = "canceling"
+	}
+	cancel := t.cancel
+	taskMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+// Finish 标记任务完成、失败或取消，并触发结束回调。
 func (t *Task) Finish(err error) {
 	taskMu.Lock()
-	defer taskMu.Unlock()
-	if err != nil {
-		t.Status = "error"
-		t.Error = err.Error()
-	} else {
+	if t.Status == "done" || t.Status == "error" || t.Status == "canceled" {
+		taskMu.Unlock()
+		return
+	}
+	if err == nil {
 		t.Status = "done"
 		if t.Total > 0 {
 			t.Done = t.Total
 		}
+	} else if t.canceled || errors.Is(err, context.Canceled) {
+		t.Status = "canceled"
+		t.Error = "已取消"
+	} else {
+		t.Status = "error"
+		t.Error = err.Error()
 	}
 	t.Speed = 0
-	if started, parseErr := time.ParseInLocation("2006-01-02 15:04:05", t.Started, time.Local); parseErr == nil {
-		t.Elapsed = time.Since(started).Milliseconds()
+	t.Elapsed = time.Since(t.startedAt).Milliseconds()
+	if t.cancel != nil {
+		t.cancel()
+	}
+	snapshot := snapshotLocked(t)
+	hook := finishHook
+	taskMu.Unlock()
+	if hook != nil {
+		hook(snapshot)
 	}
 }
 
-// ListTasks 返回全部下载任务的快照，最新的在前。
+// ListTasks 返回全部传输任务的快照，最新的在前。
 func ListTasks() []Task {
 	taskMu.Lock()
 	defer taskMu.Unlock()
@@ -140,24 +260,51 @@ func ListTasks() []Task {
 		if !ok {
 			continue
 		}
-		snapshot := *task
-		if snapshot.Status == "running" {
-			if started, err := time.ParseInLocation("2006-01-02 15:04:05", snapshot.Started, time.Local); err == nil {
-				snapshot.Elapsed = time.Since(started).Milliseconds()
-			}
-		}
-		result = append(result, snapshot)
+		result = append(result, snapshotLocked(task))
 	}
 	return result
 }
 
-// ClearFinishedTasks 清除已完成与失败的任务，保留正在运行的。
+func snapshotLocked(task *Task) Task {
+	snapshot := *task
+	snapshot.ctx = nil
+	snapshot.cancel = nil
+	if snapshot.Status == "running" || snapshot.Status == "canceling" {
+		snapshot.Elapsed = time.Since(task.startedAt).Milliseconds()
+	}
+	return snapshot
+}
+
+// CancelTask 按 ID 取消正在运行的任务。
+func CancelTask(id string) bool {
+	taskMu.Lock()
+	task, ok := taskMap[id]
+	taskMu.Unlock()
+	if !ok {
+		return false
+	}
+	task.Cancel()
+	return true
+}
+
+// TaskByID 返回指定任务的快照，用于重试时还原操作参数。
+func TaskByID(id string) (Task, bool) {
+	taskMu.Lock()
+	defer taskMu.Unlock()
+	task, ok := taskMap[id]
+	if !ok {
+		return Task{}, false
+	}
+	return snapshotLocked(task), true
+}
+
+// ClearFinishedTasks 清除已完成、失败与已取消的任务，保留正在运行的。
 func ClearFinishedTasks() {
 	taskMu.Lock()
 	defer taskMu.Unlock()
 	var kept []string
 	for _, id := range taskOrder {
-		if task, ok := taskMap[id]; ok && task.Status == "running" {
+		if task, ok := taskMap[id]; ok && (task.Status == "running" || task.Status == "canceling") {
 			kept = append(kept, id)
 			continue
 		}
@@ -169,35 +316,50 @@ func ClearFinishedTasks() {
 // multiThreadCutoff 小于该大小的文件不分片：小文件多开连接反而更慢。
 const multiThreadCutoff = 8 << 20
 
-// DownloadWithProgress 下载单个对象并实时登记进度，速度按 400 毫秒窗口计算。
+// DownloadWithProgress 下载单个对象并登记传输任务，速度按 400 毫秒窗口计算。
 // streams 大于 1 且文件足够大时按字节区间并行下载，以更充分地利用带宽。
 func DownloadWithProgress(ctx context.Context, confPath, remotePath, localDir string, streams int) (string, error) {
+	task := NewTask(ctx, "download", baseName(remotePath), remotePath, filepath.Join(localDir, baseName(remotePath)))
+	return DownloadTask(task, confPath, remotePath, localDir, streams)
+}
+
+// DownloadTask 在已登记的任务上执行下载，供传输中心取消与查看进度。
+func DownloadTask(task *Task, confPath, remotePath, localDir string, streams int) (string, error) {
 	if err := ensureConfig(confPath); err != nil {
+		task.Finish(err)
+		return "", err
+	}
+	if err := task.Context().Err(); err != nil {
+		task.Finish(err)
 		return "", err
 	}
 	parent, name := splitRemote(remotePath)
 	if name == "" {
-		return "", os.ErrInvalid
-	}
-	srcFs, err := rclonefs.NewFs(ctx, confPath, parent)
-	if err != nil {
+		err := os.ErrInvalid
+		task.Finish(err)
 		return "", err
 	}
-	srcObj, err := srcFs.NewObject(ctx, name)
+	srcFs, err := rclonefs.NewFs(task.Context(), confPath, parent)
 	if err != nil {
+		task.Finish(err)
+		return "", err
+	}
+	srcObj, err := srcFs.NewObject(task.Context(), name)
+	if err != nil {
+		task.Finish(err)
 		return "", err
 	}
 	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		task.Finish(err)
 		return "", err
 	}
 	target := filepath.Join(localDir, name)
 	size := srcObj.Size()
-	task := NewTask(remotePath, target)
 	task.SetTotal(size)
 
 	if streams > 1 && size >= multiThreadCutoff {
-		if err := downloadParallel(ctx, srcObj, target, size, streams, task); err == nil {
-			if modTime := srcObj.ModTime(ctx); !modTime.IsZero() {
+		if err := downloadParallel(task, srcObj, target, size, streams); err == nil {
+			if modTime := srcObj.ModTime(task.Context()); !modTime.IsZero() {
 				_ = os.Chtimes(target, modTime, modTime)
 			}
 			task.Finish(nil)
@@ -205,10 +367,14 @@ func DownloadWithProgress(ctx context.Context, confPath, remotePath, localDir st
 		}
 		// 分片失败（例如服务端不支持范围请求）时删除半成品，退回单流重试。
 		_ = os.Remove(target)
+		if task.Context().Err() != nil {
+			task.Finish(task.Context().Err())
+			return "", task.Context().Err()
+		}
 		task.Restart()
 	}
 
-	reader, err := srcObj.Open(ctx)
+	reader, err := srcObj.Open(task.Context())
 	if err != nil {
 		task.Finish(err)
 		return "", err
@@ -222,9 +388,13 @@ func DownloadWithProgress(ctx context.Context, confPath, remotePath, localDir st
 	}
 
 	buffer := make([]byte, 1<<20)
-	var lastBytes int64
-	lastTime := time.Now()
 	for {
+		if err := task.Context().Err(); err != nil {
+			writer.Close()
+			_ = os.Remove(target)
+			task.Finish(err)
+			return "", err
+		}
 		count, readErr := reader.Read(buffer)
 		if count > 0 {
 			if _, writeErr := writer.Write(buffer[:count]); writeErr != nil {
@@ -232,11 +402,7 @@ func DownloadWithProgress(ctx context.Context, confPath, remotePath, localDir st
 				task.Finish(writeErr)
 				return "", writeErr
 			}
-			done := task.AddBytes(int64(count))
-			if now := time.Now(); now.Sub(lastTime) >= 400*time.Millisecond {
-				task.SetSpeed(float64(done-lastBytes) / now.Sub(lastTime).Seconds())
-				lastBytes, lastTime = done, now
-			}
+			task.AddBytes(int64(count))
 		}
 		if readErr == io.EOF {
 			break
@@ -251,7 +417,7 @@ func DownloadWithProgress(ctx context.Context, confPath, remotePath, localDir st
 		task.Finish(err)
 		return "", err
 	}
-	if modTime := srcObj.ModTime(ctx); !modTime.IsZero() {
+	if modTime := srcObj.ModTime(task.Context()); !modTime.IsZero() {
 		_ = os.Chtimes(target, modTime, modTime)
 	}
 	task.Finish(nil)
@@ -259,7 +425,7 @@ func DownloadWithProgress(ctx context.Context, confPath, remotePath, localDir st
 }
 
 // downloadParallel 把对象按字节区间切给多个 goroutine 并行写入同一文件。
-func downloadParallel(ctx context.Context, src fs.Object, target string, size int64, streams int, task *Task) error {
+func downloadParallel(task *Task, src fs.Object, target string, size int64, streams int) error {
 	if streams > int(size) {
 		streams = int(size)
 	}
@@ -275,7 +441,7 @@ func downloadParallel(ctx context.Context, src fs.Object, target string, size in
 		return err
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancel(task.Context())
 	defer cancel()
 
 	chunk := (size + int64(streams) - 1) / int64(streams)
@@ -302,30 +468,12 @@ func downloadParallel(ctx context.Context, src fs.Object, target string, size in
 			}
 		}(start, end)
 	}
-
-	stop := make(chan struct{})
-	go func() {
-		ticker := time.NewTicker(400 * time.Millisecond)
-		defer ticker.Stop()
-		lastDone, lastTime := int64(0), time.Now()
-		for {
-			select {
-			case <-stop:
-				return
-			case now := <-ticker.C:
-				done := task.DoneBytes()
-				task.SetSpeed(float64(done-lastDone) / now.Sub(lastTime).Seconds())
-				lastDone, lastTime = done, now
-			}
-		}
-	}()
 	wg.Wait()
-	close(stop)
 	select {
 	case err := <-errCh:
 		return err
 	default:
-		return nil
+		return ctx.Err()
 	}
 }
 
@@ -340,6 +488,9 @@ func downloadRange(ctx context.Context, src fs.Object, file *os.File, start, end
 	buffer := make([]byte, 1<<20)
 	var offset int64
 	for offset < want {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		limit := int64(len(buffer))
 		if remaining := want - offset; remaining < limit {
 			limit = remaining
@@ -363,4 +514,108 @@ func downloadRange(ctx context.Context, src fs.Object, file *os.File, start, end
 		return io.ErrUnexpectedEOF
 	}
 	return nil
+}
+
+// taskObject 包装远程对象，在读取时累计任务进度与全局上传速度。
+type taskObject struct {
+	fs.Object
+	task    *Task
+	counter *atomic.Int64
+}
+
+func (o taskObject) Open(ctx context.Context, options ...fs.OpenOption) (io.ReadCloser, error) {
+	reader, err := o.Object.Open(ctx, options...)
+	if err != nil {
+		return nil, err
+	}
+	return &taskReader{ReadCloser: reader, task: o.task, counter: o.counter}, nil
+}
+
+type taskReader struct {
+	io.ReadCloser
+	task    *Task
+	counter *atomic.Int64
+}
+
+func (r *taskReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	if n > 0 {
+		if r.counter != nil {
+			r.counter.Add(int64(n))
+		}
+		r.task.AddBytes(int64(n))
+	}
+	return n, err
+}
+
+// DownloadFolder 递归下载远程目录到本地目录，并登记目录传输任务。
+func DownloadFolder(ctx context.Context, confPath, remoteDir, localDir string) error {
+	task := NewTask(ctx, "downloadDir", baseName(remoteDir), remoteDir, localDir)
+	return DownloadFolderTask(task, confPath, remoteDir, localDir)
+}
+
+// DownloadFolderTask 在已登记的任务上递归下载目录。
+func DownloadFolderTask(task *Task, confPath, remoteDir, localDir string) error {
+	if err := ensureConfig(confPath); err != nil {
+		task.Finish(err)
+		return err
+	}
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		task.Finish(err)
+		return err
+	}
+	srcFs, err := rclonefs.NewFs(task.Context(), confPath, remoteDir)
+	if err != nil {
+		task.Finish(err)
+		return err
+	}
+	err = rwalk.Walk(task.Context(), srcFs, "", false, -1, func(path string, entries fs.DirEntries, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		for _, entry := range entries {
+			obj, ok := entry.(fs.Object)
+			if !ok {
+				continue
+			}
+			if err := task.Context().Err(); err != nil {
+				return err
+			}
+			relative := obj.Remote()
+			target := localDir
+			if dir := filepath.Dir(relative); dir != "." {
+				target = filepath.Join(localDir, dir)
+			}
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			dstFs, err := fs.NewFs(task.Context(), target)
+			if err != nil {
+				return err
+			}
+			wrapped := taskObject{Object: obj, task: task}
+			if _, err := operations.Copy(task.Context(), dstFs, nil, filepath.Base(relative), wrapped); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	task.Finish(err)
+	return err
+}
+
+// WaitForTask 等待任务结束，主要用于需要同步结果的批量操作。
+func WaitForTask(task *Task) {
+	if task == nil {
+		return
+	}
+	for {
+		taskMu.Lock()
+		status := task.Status
+		taskMu.Unlock()
+		if status != "running" && status != "canceling" {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
