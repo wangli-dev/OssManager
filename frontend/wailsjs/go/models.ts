@@ -29,6 +29,7 @@ export namespace config {
 	    bufferSize: string;
 	    maxConcurrentTransfers: number;
 	    downloadStreams: number;
+	    pageSize: number;
 	    downloadDirectory: string;
 	    dragMode: string;
 	    autoSizeEnabled: boolean;
@@ -38,6 +39,7 @@ export namespace config {
 	    serverModtimeRemotes: string[];
 	    autoUpdate: boolean;
 	    debugLog: boolean;
+	    autoStart: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new Settings(source);
@@ -55,6 +57,7 @@ export namespace config {
 	        this.bufferSize = source["bufferSize"];
 	        this.maxConcurrentTransfers = source["maxConcurrentTransfers"];
 	        this.downloadStreams = source["downloadStreams"];
+	        this.pageSize = source["pageSize"];
 	        this.downloadDirectory = source["downloadDirectory"];
 	        this.dragMode = source["dragMode"];
 	        this.autoSizeEnabled = source["autoSizeEnabled"];
@@ -64,6 +67,7 @@ export namespace config {
 	        this.serverModtimeRemotes = source["serverModtimeRemotes"];
 	        this.autoUpdate = source["autoUpdate"];
 	        this.debugLog = source["debugLog"];
+	        this.autoStart = source["autoStart"];
 	    }
 	}
 
@@ -225,6 +229,7 @@ export namespace main {
 	    current: string;
 	    latest: string;
 	    url: string;
+	    notes: string;
 	    hasUpdate: boolean;
 	
 	    static createFrom(source: any = {}) {
@@ -236,14 +241,17 @@ export namespace main {
 	        this.current = source["current"];
 	        this.latest = source["latest"];
 	        this.url = source["url"];
+	        this.notes = source["notes"];
 	        this.hasUpdate = source["hasUpdate"];
 	    }
 	}
 	export class UpdateState {
 	    ready: boolean;
+	    current: string;
 	    version: string;
 	    url: string;
 	    path: string;
+	    notes: string;
 	    error: string;
 	
 	    static createFrom(source: any = {}) {
@@ -253,9 +261,11 @@ export namespace main {
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.ready = source["ready"];
+	        this.current = source["current"];
 	        this.version = source["version"];
 	        this.url = source["url"];
 	        this.path = source["path"];
+	        this.notes = source["notes"];
 	        this.error = source["error"];
 	    }
 	}

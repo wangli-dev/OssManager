@@ -72,4 +72,8 @@ if ($Deploy) {
     Write-Host "已部署到 $deployDir（本次备份 .bak-$stamp，历史备份仅保留最近 3 份）"
     Write-Host "启动命令（经 explorer 代理拿标准令牌，盘符才在资源管理器可见）："
     Write-Host "  Start-Process explorer.exe -ArgumentList '$deployDir\OssManager.exe'"
+    # 部署后冒烟（对应 TODO C3/B2）：验证连接读写与挂载可用，顺带确认火绒未拦截新哈希 exe 的出站。
+    Write-Host "部署后冒烟（结果看 $deployDir\go.log 里的 autotest 行）："
+    Write-Host "  & '$deployDir\OssManager.exe' --autotest          # 默认连接：列目录→上传→下载比对→挂载→卸载"
+    Write-Host "  & '$deployDir\OssManager.exe' --autotest <连接名>  # 指定连接逐个验证"
 }

@@ -18,6 +18,10 @@ export function ClearDownloadTasks() {
   return window['go']['main']['App']['ClearDownloadTasks']();
 }
 
+export function ConnectionConfigText(arg1, arg2) {
+  return window['go']['main']['App']['ConnectionConfigText'](arg1, arg2);
+}
+
 export function CopyRemote(arg1, arg2) {
   return window['go']['main']['App']['CopyRemote'](arg1, arg2);
 }
@@ -40,6 +44,10 @@ export function Delete(arg1, arg2) {
 
 export function DeleteConnection(arg1) {
   return window['go']['main']['App']['DeleteConnection'](arg1);
+}
+
+export function DeleteLocal(arg1) {
+  return window['go']['main']['App']['DeleteLocal'](arg1);
 }
 
 export function DirSize(arg1) {
@@ -66,8 +74,8 @@ export function DownloadTasks() {
   return window['go']['main']['App']['DownloadTasks']();
 }
 
-export function DownloadUpdate(arg1, arg2) {
-  return window['go']['main']['App']['DownloadUpdate'](arg1, arg2);
+export function DownloadUpdate(arg1, arg2, arg3) {
+  return window['go']['main']['App']['DownloadUpdate'](arg1, arg2, arg3);
 }
 
 export function DragOutFiles(arg1) {

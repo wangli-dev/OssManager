@@ -17,6 +17,8 @@ export function ClearDownloadHistory():Promise<void>;
 
 export function ClearDownloadTasks():Promise<void>;
 
+export function ConnectionConfigText(arg1:string,arg2:boolean):Promise<string>;
+
 export function CopyRemote(arg1:string,arg2:string):Promise<string>;
 
 export function CopyRemoteDir(arg1:string,arg2:string):Promise<string>;
@@ -28,6 +30,8 @@ export function CreateBucket(arg1:string,arg2:string):Promise<void>;
 export function Delete(arg1:string,arg2:boolean):Promise<void>;
 
 export function DeleteConnection(arg1:string):Promise<void>;
+
+export function DeleteLocal(arg1:Array<string>):Promise<void>;
 
 export function DirSize(arg1:string):Promise<number>;
 
@@ -41,7 +45,7 @@ export function DownloadHistory():Promise<Array<download.Record>>;
 
 export function DownloadTasks():Promise<Array<transfer.Task>>;
 
-export function DownloadUpdate(arg1:string,arg2:string):Promise<void>;
+export function DownloadUpdate(arg1:string,arg2:string,arg3:string):Promise<void>;
 
 export function DragOutFiles(arg1:Array<string>):Promise<string>;
 
