@@ -7,7 +7,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -16,7 +15,6 @@ import (
 	"OssManager/internal/config"
 	"OssManager/internal/mount"
 	"OssManager/internal/singleinstance"
-	"OssManager/internal/tray"
 	"OssManager/internal/vault"
 )
 
@@ -57,74 +55,9 @@ func runMountDaemon() {
 	lastAttempt := map[string]time.Time{}
 	lastProblem := map[string]string{}
 	idleSince := time.Now()
-	quit := make(chan struct{})
-	remount := make(chan struct{}, 1)
-	var quitOnce sync.Once
-
-	exitDaemon := func() {
-		quitOnce.Do(func() { close(quit) })
-		tray.Stop()
-	}
-
-	// 托盘菜单读取挂载状态文件；卸载直接改写挂载记录，由本循环完成实际卸载。
-	go func() {
-		daemonLogf("tray starting")
-		err := tray.Run(tray.Callbacks{
-			Open: func() {
-				exe, err := os.Executable()
-				if err != nil {
-					return
-				}
-				cmd := exec.Command(exe)
-				cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
-				_ = cmd.Start()
-			},
-			Exit:  exitDaemon,
-			Items: trayItems,
-			Unmount: func(drive string) {
-				removeDaemonMountRecord(drive)
-				daemonLogf("tray unmount %s", drive)
-			},
-			Remount: func() {
-				select {
-				case remount <- struct{}{}:
-				default:
-				}
-			},
-			Autostart: func() bool {
-				return config.LoadSettings().AutoStart
-			},
-			ToggleAutostart: func() bool {
-				value := config.LoadSettings()
-				value.AutoStart = !value.AutoStart
-				_ = config.SaveSettings(value)
-				syncAutoStart(value.AutoStart)
-				daemonLogf("tray autostart=%v", value.AutoStart)
-				tray.Update()
-				return value.AutoStart
-			},
-		})
-		if err != nil {
-			daemonLogf("tray init err=%v", err)
-		} else {
-			daemonLogf("tray stopped")
-		}
-	}()
 	daemonLogf("start conf=%s", settings.RcloneConfig)
 
 	for {
-		select {
-		case <-quit:
-			for drive := range manager.List() {
-				if err := manager.Unmount(drive); err != nil {
-					daemonLogf("exit unmount %s err=%v", drive, err)
-				}
-			}
-			mount.WriteStatus(nil)
-			daemonLogf("exit by tray")
-			return
-		default:
-		}
 		// 启用主密码时，后台进程通过主界面解锁后留下的会话文件获取配置密码。
 		if !vault.Unlocked() {
 			if vault.TrySession() {
@@ -136,13 +69,6 @@ func runMountDaemon() {
 				time.Sleep(2 * time.Second)
 				continue
 			}
-		}
-		select {
-		case <-remount:
-			lastAttempt = map[string]time.Time{}
-			lastProblem = map[string]string{}
-			daemonLogf("tray remount requested")
-		default:
 		}
 		records := config.ReadMountRecords()
 		desired := map[string]config.MountRecord{}
@@ -217,13 +143,11 @@ func runMountDaemon() {
 			}
 		}
 		mount.WriteStatus(statuses)
-		tray.Update()
-		// 没有挂载需求且未开启开机自启时退出，避免长期占着 exe；
-		// 开启自启后保留托盘，方便查看状态或退出后台。
-		if len(desired) == 0 && len(manager.List()) == 0 && !config.LoadSettings().AutoStart {
+		// 没有挂载需求时退出，避免长期占着 exe；
+		// 开机自启只影响是否随登录启动，后台进程本身不常驻。
+		if len(desired) == 0 && len(manager.List()) == 0 {
 			if time.Since(idleSince) > 60*time.Second {
 				daemonLogf("exit idle")
-				tray.Stop()
 				return
 			}
 		} else {
@@ -306,34 +230,5 @@ func waitForDrivesGone(drives []string, timeout time.Duration) bool {
 			return false
 		}
 		time.Sleep(500 * time.Millisecond)
-	}
-}
-
-// trayItems 把挂载状态文件转换为托盘菜单条目。
-func trayItems() []tray.Item {
-	statuses := mount.ReadStatus()
-	result := make([]tray.Item, 0, len(statuses))
-	for _, item := range statuses {
-		result = append(result, tray.Item{
-			Drive:  item.Drive,
-			Remote: item.Remote,
-			State:  item.State,
-			Error:  item.Error,
-		})
-	}
-	return result
-}
-
-// removeDaemonMountRecord 从 mounts.txt 删除指定盘符，由挂载循环执行卸载。
-func removeDaemonMountRecord(drive string) {
-	records := config.ReadMountRecords()
-	kept := make([]config.MountRecord, 0, len(records))
-	for _, record := range records {
-		if !strings.EqualFold(record.Drive, drive) {
-			kept = append(kept, record)
-		}
-	}
-	if len(kept) != len(records) {
-		_ = config.WriteMountRecords(kept)
 	}
 }

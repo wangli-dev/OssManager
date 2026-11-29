@@ -39,6 +39,13 @@ const state = {
   mountStatus: [],
   vault: { passwordEnabled: false, unlocked: true, mode: 'dpapi' },
   transferTasks: [],
+  // 连接栏搜索与分组：分组保存在 localStorage，{连接名: 分组名}。
+  connFilter: '',
+  connGroups: {},
+  connGroupCollapsed: {},
+  // 远程目录分页游标：S3 类连接走服务端分页，cursor 非空表示还有更多。
+  remoteCursor: '',
+  loadingMore: false,
 };
 
 let dragName = null;
@@ -62,7 +69,7 @@ let tabDragItem = null;
 
 function cacheOf(name) {
   if (!tabCache[name]) {
-    tabCache[name] = { path: '', entries: [], selected: null, multi: [], error: null, scrollTop: 0, loaded: false, page: 0 };
+    tabCache[name] = { path: '', entries: [], selected: null, multi: [], error: null, scrollTop: 0, loaded: false, page: 0, cursor: '' };
     tabOrder.push(name);
   }
   return tabCache[name];
@@ -73,6 +80,7 @@ function saveActiveTab() {
   const c = cacheOf(state.active);
   c.path = state.path;
   c.entries = state.entries;
+  c.cursor = state.remoteCursor;
   c.selected = state.selected;
   c.multi = Array.from(state.multi);
   c.page = state.page;
@@ -84,6 +92,7 @@ function restoreActiveTab() {
   const c = cacheOf(state.active);
   state.path = c.path;
   state.entries = c.entries;
+  state.remoteCursor = c.cursor || '';
   state.selected = c.selected;
   state.multi = new Set(c.multi);
   state.page = c.page || 0;
@@ -372,7 +381,6 @@ function openMoreMenu(event) {
     { label: '复制全部连接配置（含密钥）', action: copyAllConnectionConfig },
     { separator: true },
     { label: '导入连接…', action: importJson },
-    { label: '从 rclone.conf 导入…', action: importRcloneConfig },
     { label: '导出连接…', action: exportJson },
     { separator: true },
     { label: '分享记录…', action: openShareHistory },
@@ -637,16 +645,23 @@ function paginate(list) {
 function renderPager(info) {
   const pager = document.getElementById('pager');
   if (!pager) return;
-  if (!info || info.total <= info.size) {
+  const hasMore = state.view !== 'local' && !!state.remoteCursor;
+  if (!info || (info.total <= info.size && !hasMore)) {
     pager.style.display = 'none';
     return;
   }
   pager.style.display = 'flex';
-  document.getElementById('pager-info').textContent = `第 ${info.page + 1} / ${info.pages} 页 · 共 ${info.total} 项`;
+  const more = hasMore ? ' · 已加载 ' + info.total + ' 项，还有更多' : '';
+  document.getElementById('pager-info').textContent = `第 ${info.page + 1} / ${info.pages} 页 · 共 ${info.total} 项${more}`;
   document.getElementById('page-prev').disabled = info.page <= 0;
   document.getElementById('page-next').disabled = info.page >= info.pages - 1;
   const input = document.getElementById('page-size');
   if (input && document.activeElement !== input) input.value = info.size;
+  const loadMore = document.getElementById('load-more');
+  if (loadMore) {
+    loadMore.style.display = hasMore ? 'inline-block' : 'none';
+    loadMore.disabled = !!state.loadingMore;
+  }
 }
 
 function rerenderCurrentList() {
@@ -986,6 +1001,7 @@ function renderShell() {
       <div id="conn-handle-open" class="conn-handle open" title="展开连接栏" style="display:none">›</div>
       <aside id="conn-pane">
         <div class="list-head"><span class="list-title">连接</span><span class="list-tools-inline"><button id="btn-refresh" title="刷新连接列表">${ICONS.refresh}</button></span></div>
+        <input id="conn-search" placeholder="搜索连接（名称/类型）" title="按名称或类型过滤连接" />
         <div id="connections"></div>
         <div class="fav-head" id="fav-head" style="display:none"></div>
         <div id="favorites" style="display:none"></div>
@@ -1041,6 +1057,7 @@ function renderShell() {
           <button id="page-prev" class="icon-btn" title="上一页">‹</button>
           <button id="page-next" class="icon-btn" title="下一页">›</button>
           <label>每页 <input id="page-size" type="number" min="20" max="2000" /> 条</label>
+          <button id="load-more" class="chip" title="从服务端继续加载更多条目" style="display:none">加载更多</button>
         </div>
       </section>
     </main>
@@ -1139,6 +1156,22 @@ function renderShell() {
       <div class="footer">
         <button id="policy-cancel">取消</button>
         <button id="policy-save" class="primary">保存策略</button>
+      </div>
+    </dialog>
+    <dialog id="bucket-mgmt-dialog">
+      <h2 id="bm-title">桶管理</h2>
+      <div class="bm-tabs">
+        <button data-bm-tab="lifecycle">生命周期</button>
+        <button data-bm-tab="cors">CORS</button>
+        <button data-bm-tab="website">静态网站</button>
+        <button data-bm-tab="encryption">加密</button>
+        <button data-bm-tab="lock">对象锁</button>
+        <button data-bm-tab="replication">复制</button>
+      </div>
+      <div id="bm-body"></div>
+      <div class="footer">
+        <button id="bm-cancel">关闭</button>
+        <button id="bm-save" class="primary">保存当前页</button>
       </div>
     </dialog>
     <dialog id="settings-dialog" class="settings">
@@ -1497,12 +1530,22 @@ function renderShell() {
   updateWindowMaxIcon();
   state.connCollapsed = localStorage.getItem('ossmanager.connCollapsed') === '1';
   applyConnCollapsed();
+  try {
+    state.connGroups = JSON.parse(localStorage.getItem('ossmanager.connGroups') || '{}') || {};
+    state.connGroupCollapsed = JSON.parse(localStorage.getItem('ossmanager.connGroupCollapsed') || '{}') || {};
+  } catch (err) { state.connGroups = {}; state.connGroupCollapsed = {}; }
+  const connSearch = document.getElementById('conn-search');
+  if (connSearch) connSearch.oninput = (e) => {
+    state.connFilter = e.target.value;
+    renderConnections();
+  };
   document.getElementById('btn-refresh').onclick = refresh;
   document.getElementById('btn-list-refresh').onclick = refreshCurrentView;
   document.getElementById('btn-upload').onclick = uploadFiles;
   document.getElementById('btn-download').onclick = downloadSelected;
   document.getElementById('page-prev').onclick = () => changePage(-1);
   document.getElementById('page-next').onclick = () => changePage(1);
+  document.getElementById('load-more').onclick = loadMoreEntries;
   document.getElementById('page-size').onchange = updatePageSize;
   document.getElementById('local-copy-selected').onclick = (e) => { e.stopPropagation(); const source = localSelectionSource(); if (source) openCopyMenu(e.currentTarget, source); };
   document.getElementById('local-delete-selected').onclick = () => deleteLocalPaths(Array.from(state.localMulti));
@@ -1613,6 +1656,11 @@ function renderShell() {
   document.getElementById('acl-private').onclick = () => applyACL('private');
   document.getElementById('acl-public-read').onclick = () => applyACL('public-read');
   document.getElementById('pd-apply').onclick = applyStatement;
+  document.querySelectorAll('#bucket-mgmt-dialog [data-bm-tab]').forEach((node) => {
+    node.onclick = () => { bucketMgmt.active = node.dataset.bmTab; renderBucketMgmt(); };
+  });
+  document.getElementById('bm-cancel').onclick = () => document.getElementById('bucket-mgmt-dialog').close();
+  document.getElementById('bm-save').onclick = saveBucketMgmt;
   document.getElementById('settings-x').onclick = () => document.getElementById('settings-dialog').close();
   document.getElementById('settings-save').onclick = () => saveSettings(false);
   document.getElementById('settings-save-close').onclick = () => saveSettings(true);
@@ -2041,14 +2089,24 @@ function updateFavMenuButton() {
 }
 
 function connectionListHTML() {
-  const localPath = state.localTab ? state.localTab.path : (state.local.path || '');
-  const localRows = `<div class="conn local-entry${state.connSelected === 'local' ? ' selected' : ''}" data-local="1" data-conn-key="local" title="双击打开此电脑">
-      <span class="title"><span class="name">此电脑</span><span class="badge type">本地</span></span>
-      <span class="badge">${esc(localPath)}</span></div>`
-    + visibleShares().map((share) => `<div class="conn local-entry${state.connSelected === 'share:' + share.remote ? ' selected' : ''}" data-share="${esc(share.remote)}" data-conn-key="share:${esc(share.remote)}" title="双击打开 ${esc(share.remote)}">
-      <span class="title"><span class="name">${esc(shareLabel(share))}</span><span class="badge type">网络</span></span>
-      ${share.local ? `<span class="badge">${esc(share.local.replace(/\\$/, ''))}</span>` : ''}</div>`).join('');
-  const connections = state.connections.map((c) => {
+  // 连接列表只展示名称与类型，不展示随页签变化的文件路径。
+  // connFilter 过滤远程连接；分组按名称聚合，未分组连接显示在最前面。
+  const keyword = state.connFilter.trim().toLowerCase();
+  const matches = (c) => !keyword
+    || (c.displayName || c.name).toLowerCase().includes(keyword)
+    || c.name.toLowerCase().includes(keyword)
+    || (c.type || '').toLowerCase().includes(keyword);
+  const list = state.connections.filter(matches);
+  const groups = [];
+  const grouped = new Map();
+  const ungrouped = [];
+  for (const c of list) {
+    const group = (state.connGroups[c.name] || '').trim();
+    if (!group) { ungrouped.push(c); continue; }
+    if (!grouped.has(group)) { grouped.set(group, []); groups.push(group); }
+    grouped.get(group).push(c);
+  }
+  const connHTML = (c) => {
     const drive = mountDriveOf(c.name);
     const status = mountStatusOf(c.name);
     const driveBadge = drive
@@ -2059,8 +2117,19 @@ function connectionListHTML() {
     return `<div class="conn${active ? ' active' : ''}${selected ? ' selected' : ''}" data-name="${esc(c.name)}" data-conn-key="remote:${esc(c.name)}" title="双击打开 ${esc(c.displayName || c.name)}">
       <span class="title"><span class="name" title="${esc(c.displayName || c.name)}">${esc(c.displayName || c.name)}</span><span class="badge type">${esc(c.type || '')}</span></span>
       ${driveBadge}</div>`;
-  }).join('');
-  return localRows + '<div class="conn-sep"></div>' + (connections || '<div class="empty">没有连接</div>');
+  };
+  const localRows = `<div class="conn local-entry${state.connSelected === 'local' ? ' selected' : ''}" data-local="1" data-conn-key="local" title="双击打开此电脑">
+      <span class="title"><span class="name">此电脑</span><span class="badge type">本地</span></span></div>`
+    + visibleShares().map((share) => `<div class="conn local-entry${state.connSelected === 'share:' + share.remote ? ' selected' : ''}" data-share="${esc(share.remote)}" data-conn-key="share:${esc(share.remote)}" title="双击打开 ${esc(share.remote)}">
+      <span class="title"><span class="name">${esc(shareLabel(share))}</span><span class="badge type">网络</span></span></div>`).join('');
+  let connectionRows = ungrouped.map(connHTML).join('');
+  for (const group of groups) {
+    const collapsed = !!state.connGroupCollapsed[group];
+    connectionRows += `<div class="conn-group-head${collapsed ? ' collapsed' : ''}" data-group="${esc(group)}" title="点击展开或收起分组">
+      <span class="group-arrow">${collapsed ? '▸' : '▾'}</span><span class="group-name">${esc(group)}</span><span class="group-count">${grouped.get(group).length}</span></div>`
+      + (collapsed ? '' : grouped.get(group).map(connHTML).join(''));
+  }
+  return localRows + '<div class="conn-sep"></div>' + (connectionRows || '<div class="empty">' + (keyword ? '没有匹配的连接' : '没有连接') + '</div>');
 }
 
 // selectConnEntry 单击只选中，避免误触打开页签；双击才打开。
@@ -2072,6 +2141,14 @@ function selectConnEntry(key) {
 }
 
 function bindConnectionList(host) {
+  host.querySelectorAll('.conn-group-head').forEach((node) => {
+    node.onclick = () => {
+      const group = node.dataset.group;
+      state.connGroupCollapsed[group] = !state.connGroupCollapsed[group];
+      localStorage.setItem('ossmanager.connGroupCollapsed', JSON.stringify(state.connGroupCollapsed));
+      renderConnections();
+    };
+  });
   host.querySelectorAll('.conn.local-entry').forEach((node) => {
     node.onclick = () => selectConnEntry(node.dataset.connKey);
     node.ondblclick = () => openLocalEntry(node);
@@ -2134,6 +2211,7 @@ function bindConnectionList(host) {
         { label: '编辑连接…', action: () => openEdit(name) },
         { label: '测试连接', action: () => testConnection(name) },
         { label: '修改名称…', action: () => renameConnection(name) },
+        { label: state.connGroups[name] ? '移出分组' : '移动到分组…', action: () => setConnGroup(name) },
         { separator: true },
         { label: '查看凭据…', action: () => showCredentials(name) },
         { label: '复制连接地址', action: () => copyConnectionAddress(name) },
@@ -2477,11 +2555,13 @@ async function loadEntries() {
   const remote = reqName + ':' + reqPath;
   setStatus('正在读取 ' + remote + ' …');
   try {
-    const entries = (await api().List(remote)) || [];
+    // 首页走服务端分页：大目录只取第一页，剩余条目点「加载更多」继续取。
+    const page = await api().ListPaged(remote, '', 1000);
     if (seq !== browseSeq || state.active !== reqName) return;
-    state.entries = entries;
+    state.entries = (page && page.entries) || [];
+    state.remoteCursor = (page && page.cursor) || '';
     const c = cacheOf(reqName);
-    c.entries = entries; c.path = state.path; c.loaded = true; c.error = null;
+    c.entries = state.entries; c.cursor = state.remoteCursor; c.path = state.path; c.loaded = true; c.error = null;
     renderEntries();
     applyPendingSelect(reqPath);
     renderTabs();
@@ -2502,6 +2582,34 @@ async function loadEntries() {
     renderTabs();
     const hint = describeError(err);
     setStatus(hint || ('读取失败：' + err), true);
+  }
+}
+
+// loadMoreEntries 用当前游标继续从服务端加载下一页，追加到已加载列表。
+async function loadMoreEntries() {
+  if (!state.active || !state.remoteCursor || state.loadingMore) return;
+  const seq = browseSeq;
+  const remote = state.active + ':' + state.path;
+  state.loadingMore = true;
+  const button = document.getElementById('load-more');
+  if (button) { button.disabled = true; button.textContent = '加载中…'; }
+  setStatus('正在加载更多条目…');
+  try {
+    const page = await api().ListPaged(remote, state.remoteCursor, 1000);
+    if (seq !== browseSeq) return;
+    state.entries = state.entries.concat((page && page.entries) || []);
+    state.remoteCursor = (page && page.cursor) || '';
+    const c = cacheOf(state.active);
+    c.entries = state.entries; c.cursor = state.remoteCursor;
+    renderEntries();
+    updateFooter();
+    scheduleAutoSize();
+    setStatus(`已加载 ${state.entries.length} 项`);
+  } catch (err) {
+    notify('加载更多失败：' + err, true);
+  } finally {
+    state.loadingMore = false;
+    if (button) { button.disabled = false; button.textContent = '加载更多'; }
   }
 }
 
@@ -2859,6 +2967,7 @@ function renderEntries() {
         items.push({ label: '移动到…', action: () => openCopyPicker(remoteCopySource(name, true), currentCopyTarget(), 'move') });
         if (!state.search.active && !state.path) {
           items.push({ separator: true });
+          items.push({ label: '桶管理…', action: () => openBucketMgmt(name) });
           items.push({ label: '编辑桶策略…', action: () => openPolicy(name) });
           items.push({ label: '版本管理…', action: () => openVersions(name, '') });
           items.push({ label: '新建桶…', action: () => createBucket() });
@@ -2872,6 +2981,7 @@ function renderEntries() {
         items.push({ separator: true });
         items.push({ label: '复制下载链接…', action: () => copyLink(remotePath) });
         items.push({ label: '元数据 / 标签…', action: () => openObjectMeta(remotePath) });
+        items.push({ label: '访问权限（ACL）…', action: () => openObjectAcl(remotePath) });
         items.push({ label: '历史版本…', action: () => openVersions(currentBucket(), currentKeyPrefix()) });
         items.push({ label: '对象属性…', action: () => showInfo(remotePath) });
         items.push({ label: '校验和…', action: () => showObjectHash(remotePath) });
@@ -3972,7 +4082,14 @@ async function deleteConnection(name) {
     okText: '删除连接',
   });
   if (!result.ok) return;
-  try { await api().DeleteConnection(name); await refresh(); notify('已删除'); }
+  try {
+    await api().DeleteConnection(name);
+    if (state.connGroups[name]) {
+      delete state.connGroups[name];
+      localStorage.setItem('ossmanager.connGroups', JSON.stringify(state.connGroups));
+    }
+    await refresh(); notify('已删除');
+  }
   catch (err) { setStatus('删除失败：' + err, true); }
 }
 
@@ -3982,6 +4099,11 @@ async function renameConnection(name) {
   try {
     const finalName = next.trim();
     await api().RenameConnection(name, finalName);
+    if (state.connGroups[name]) {
+      state.connGroups[finalName] = state.connGroups[name];
+      delete state.connGroups[name];
+      localStorage.setItem('ossmanager.connGroups', JSON.stringify(state.connGroups));
+    }
     if (tabCache[name]) {
       tabCache[finalName] = tabCache[name];
       delete tabCache[name];
@@ -3998,6 +4120,18 @@ async function testConnection(name) {
   setStatus('正在测试 ' + name + ' …');
   try { await api().TestConnection(name); notify('连接正常'); }
   catch (err) { setStatus('连接失败：' + err, true); }
+}
+
+// setConnGroup 把连接移入分组；输入空串表示移出分组，重命名连接时同步更新分组表。
+async function setConnGroup(name) {
+  const current = state.connGroups[name] || '';
+  const next = (await askInput('分组名称（留空移出分组，已有分组：' + Object.keys(state.connGroups).map((k) => state.connGroups[k]).filter((v, i, a) => a.indexOf(v) === i).join('、') + '）', current) || '').trim();
+  if (next === current) return;
+  if (next === '') delete state.connGroups[name];
+  else state.connGroups[name] = next;
+  localStorage.setItem('ossmanager.connGroups', JSON.stringify(state.connGroups));
+  renderConnections();
+  notify(next ? '已移入分组：' + next : '已移出分组');
 }
 
 async function copySelected() {
@@ -5615,24 +5749,236 @@ async function savePolicy() {
   } catch (err) { notify('保存策略失败：' + err, true); }
 }
 
-// importRcloneConfig 从其他 rclone.conf 复制连接段，默认跳过同名连接。
-async function importRcloneConfig() {
-  const path = await api().PickFile();
-  if (!path) return;
+// ---- 桶管理：生命周期 / CORS / 静态网站 / 加密 / 对象锁 / 复制 ----
+
+const bucketMgmt = {
+  remote: '',
+  bucket: '',
+  active: 'lifecycle',
+  lifecycle: [],
+  cors: [],
+  website: { indexDocument: '', errorDocument: '' },
+  encryption: { algorithm: '', kmsKeyId: '' },
+  lock: { enabled: false, mode: 'governance', days: 0 },
+  replication: '',
+};
+
+const BM_TABS = [
+  ['lifecycle', '生命周期'],
+  ['cors', 'CORS'],
+  ['website', '静态网站'],
+  ['encryption', '加密'],
+  ['lock', '对象锁'],
+  ['replication', '复制'],
+];
+
+async function openBucketMgmt(bucket) {
+  bucketMgmt.remote = state.active;
+  bucketMgmt.bucket = bucket;
+  bucketMgmt.active = 'lifecycle';
+  document.getElementById('bm-title').textContent = '桶管理：' + bucket;
+  document.getElementById('bucket-mgmt-dialog').showModal();
+  await loadBucketMgmt();
+  renderBucketMgmt();
+}
+
+async function loadBucketMgmt() {
+  const remote = bucketMgmt.remote, bucket = bucketMgmt.bucket;
+  const tasks = [
+    api().GetBucketLifecycle(remote, bucket).then((v) => { bucketMgmt.lifecycle = v || []; }).catch(() => { bucketMgmt.lifecycle = []; }),
+    api().GetBucketCors(remote, bucket).then((v) => { bucketMgmt.cors = v || []; }).catch(() => { bucketMgmt.cors = []; }),
+    api().GetBucketWebsite(remote, bucket).then((v) => { bucketMgmt.website = v || { indexDocument: '', errorDocument: '' }; }).catch(() => { bucketMgmt.website = { indexDocument: '', errorDocument: '' }; }),
+    api().GetBucketEncryption(remote, bucket).then((v) => { bucketMgmt.encryption = v || { algorithm: '', kmsKeyId: '' }; }).catch(() => { bucketMgmt.encryption = { algorithm: '', kmsKeyId: '' }; }),
+    api().GetObjectLockConfig(remote, bucket).then((v) => { bucketMgmt.lock = v || { enabled: false, mode: 'governance', days: 0 }; }).catch(() => { bucketMgmt.lock = { enabled: false, mode: 'governance', days: 0 }; }),
+    api().GetBucketReplication(remote, bucket).then((v) => { bucketMgmt.replication = v || ''; }).catch(() => { bucketMgmt.replication = ''; }),
+  ];
+  await Promise.all(tasks);
+}
+
+function renderBucketMgmt() {
+  document.querySelectorAll('#bucket-mgmt-dialog [data-bm-tab]').forEach((node) => {
+    node.classList.toggle('active', node.dataset.bmTab === bucketMgmt.active);
+  });
+  const body = document.getElementById('bm-body');
+  if (bucketMgmt.active === 'lifecycle') body.innerHTML = bmLifecycleHTML();
+  else if (bucketMgmt.active === 'cors') body.innerHTML = bmCorsHTML();
+  else if (bucketMgmt.active === 'website') body.innerHTML = bmWebsiteHTML();
+  else if (bucketMgmt.active === 'encryption') body.innerHTML = bmEncryptionHTML();
+  else if (bucketMgmt.active === 'lock') body.innerHTML = bmLockHTML();
+  else body.innerHTML = bmReplicationHTML();
+  bindBucketMgmt();
+}
+
+function bmLifecycleHTML() {
+  const rows = bucketMgmt.lifecycle.map((rule, index) => `
+    <tr>
+      <td><input data-lf-id="${index}" value="${esc(rule.id || '')}" /></td>
+      <td><input data-lf-prefix="${index}" value="${esc(rule.prefix || '')}" placeholder="留空为全部对象" /></td>
+      <td><input data-lf-expiry="${index}" type="number" min="0" value="${rule.expiryDays || 0}" /></td>
+      <td><input data-lf-noncurrent="${index}" type="number" min="0" value="${rule.noncurrentDays || 0}" /></td>
+      <td><input data-lf-mpu="${index}" type="number" min="0" value="${rule.abortMpuDays || 0}" /></td>
+      <td><select data-lf-status="${index}"><option value="Enabled"${rule.status !== 'Disabled' ? ' selected' : ''}>启用</option><option value="Disabled"${rule.status === 'Disabled' ? ' selected' : ''}>停用</option></select></td>
+      <td><button class="icon-btn" data-lf-del="${index}" title="删除规则">✕</button></td>
+    </tr>`).join('');
+  return `<table class="bm-table"><thead><tr><th>规则 ID</th><th>前缀</th><th>过期天数</th><th>非当前版本天数</th><th>分片中止天数</th><th>状态</th><th></th></tr></thead><tbody>${rows || ''}</tbody></table>
+    <p class="bm-hint">规则为空并保存时清除全部生命周期配置；过期天数与分片中止天数填 0 表示不启用。</p>
+    <button id="bm-lf-add">+ 添加规则</button>`;
+}
+
+function bmCorsHTML() {
+  const rows = bucketMgmt.cors.map((rule, index) => `
+    <tr>
+      <td><input data-cr-origins="${index}" value="${esc((rule.allowedOrigins || []).join(','))}" placeholder="https://example.com" /></td>
+      <td><input data-cr-methods="${index}" value="${esc((rule.allowedMethods || []).join(','))}" placeholder="GET,PUT" /></td>
+      <td><input data-cr-headers="${index}" value="${esc((rule.allowedHeaders || []).join(','))}" /></td>
+      <td><input data-cr-expose="${index}" value="${esc((rule.exposeHeaders || []).join(','))}" /></td>
+      <td><input data-cr-maxage="${index}" type="number" min="0" value="${rule.maxAgeSeconds || 0}" /></td>
+      <td><button class="icon-btn" data-cr-del="${index}" title="删除规则">✕</button></td>
+    </tr>`).join('');
+  return `<table class="bm-table"><thead><tr><th>允许来源</th><th>允许方法</th><th>允许头</th><th>暴露头</th><th>缓存(秒)</th><th></th></tr></thead><tbody>${rows || ''}</tbody></table>
+    <p class="bm-hint">多个值用英文逗号分隔；规则为空并保存时清除 CORS 配置。</p>
+    <button id="bm-cr-add">+ 添加规则</button>`;
+}
+
+function bmWebsiteHTML() {
+  const site = bucketMgmt.website;
+  return `<label>索引文档（例如 index.html）</label><input id="bm-web-index" value="${esc(site.indexDocument || '')}" placeholder="留空关闭静态网站托管" />
+    <label>错误文档（可选）</label><input id="bm-web-error" value="${esc(site.errorDocument || '')}" placeholder="404.html" />
+    <p class="bm-hint">索引文档留空并保存时关闭静态网站托管。</p>`;
+}
+
+function bmEncryptionHTML() {
+  const enc = bucketMgmt.encryption;
+  return `<label>默认加密算法</label>
+    <select id="bm-enc-alg">
+      <option value=""${!enc.algorithm ? ' selected' : ''}>未配置（服务默认）</option>
+      <option value="AES256"${enc.algorithm === 'AES256' ? ' selected' : ''}>SSE-S3（AES256）</option>
+      <option value="aws:kms"${enc.algorithm === 'aws:kms' ? ' selected' : ''}>SSE-KMS</option>
+    </select>
+    <label>KMS 密钥 ID（仅 SSE-KMS）</label><input id="bm-enc-key" value="${esc(enc.kmsKeyId || '')}" />`;
+}
+
+function bmLockHTML() {
+  const lock = bucketMgmt.lock;
+  return `<label><input id="bm-lock-enabled" type="checkbox"${lock.enabled ? ' checked' : ''} /> 启用对象锁</label>
+    <label>默认保留模式</label>
+    <select id="bm-lock-mode">
+      <option value="governance"${(lock.mode || '').toLowerCase() === 'governance' ? ' selected' : ''}>governance（可提权解除）</option>
+      <option value="compliance"${(lock.mode || '').toLowerCase() === 'compliance' ? ' selected' : ''}>compliance（不可解除）</option>
+    </select>
+    <label>默认保留天数</label><input id="bm-lock-days" type="number" min="0" value="${lock.days || 0}" />
+    <p class="bm-hint">注意：部分存储（如 MinIO）要求创建桶时就开启对象锁，此后开关可能无法更改；天数为 0 表示只启用锁不设默认保留。</p>`;
+}
+
+function bmReplicationHTML() {
+  return `<label>复制规则 JSON（跨桶/跨区域复制）</label>
+    <textarea id="bm-rep-text" rows="14">${esc(bucketMgmt.replication || '')}</textarea>
+    <p class="bm-hint">需要 role（IAM 角色 ARN）与 rules 数组；留空并保存时删除复制配置。示例：{"Role":"arn:aws:iam::123:role/rep","Rules":[{"Status":"Enabled","Priority":1,"DeleteMarkerReplication":{"Status":"Enabled"},"Filter":{"Prefix":""},"Destination":{"Bucket":"arn:aws:s3:::target-bucket"}}]}</p>`;
+}
+
+function bindBucketMgmt() {
+  const body = document.getElementById('bm-body');
+  body.querySelectorAll('[data-lf-del]').forEach((node) => {
+    node.onclick = () => { bucketMgmt.lifecycle.splice(Number(node.dataset.lfDel), 1); renderBucketMgmt(); };
+  });
+  const lfAdd = document.getElementById('bm-lf-add');
+  if (lfAdd) lfAdd.onclick = () => {
+    bucketMgmt.lifecycle.push({ id: '', prefix: '', expiryDays: 0, noncurrentDays: 0, abortMpuDays: 0, status: 'Enabled' });
+    renderBucketMgmt();
+  };
+  body.querySelectorAll('[data-cr-del]').forEach((node) => {
+    node.onclick = () => { bucketMgmt.cors.splice(Number(node.dataset.crDel), 1); renderBucketMgmt(); };
+  });
+  const crAdd = document.getElementById('bm-cr-add');
+  if (crAdd) crAdd.onclick = () => {
+    bucketMgmt.cors.push({ allowedOrigins: ['*'], allowedMethods: ['GET'], allowedHeaders: [], exposeHeaders: [], maxAgeSeconds: 0 });
+    renderBucketMgmt();
+  };
+}
+
+// collectLifecycle / collectCors 从表格输入读取当前编辑值。
+function collectLifecycle() {
+  return bucketMgmt.lifecycle.map((rule, index) => ({
+    id: document.querySelector(`[data-lf-id="${index}"]`).value.trim(),
+    prefix: document.querySelector(`[data-lf-prefix="${index}"]`).value.trim(),
+    expiryDays: parseInt(document.querySelector(`[data-lf-expiry="${index}"]`).value, 10) || 0,
+    noncurrentDays: parseInt(document.querySelector(`[data-lf-noncurrent="${index}"]`).value, 10) || 0,
+    abortMpuDays: parseInt(document.querySelector(`[data-lf-mpu="${index}"]`).value, 10) || 0,
+    status: document.querySelector(`[data-lf-status="${index}"]`).value,
+  }));
+}
+
+function collectCors() {
+  const split = (value) => value.split(',').map((item) => item.trim()).filter(Boolean);
+  return bucketMgmt.cors.map((rule, index) => ({
+    allowedOrigins: split(document.querySelector(`[data-cr-origins="${index}"]`).value),
+    allowedMethods: split(document.querySelector(`[data-cr-methods="${index}"]`).value),
+    allowedHeaders: split(document.querySelector(`[data-cr-headers="${index}"]`).value),
+    exposeHeaders: split(document.querySelector(`[data-cr-expose="${index}"]`).value),
+    maxAgeSeconds: parseInt(document.querySelector(`[data-cr-maxage="${index}"]`).value, 10) || 0,
+  }));
+}
+
+async function saveBucketMgmt() {
+  const remote = bucketMgmt.remote, bucket = bucketMgmt.bucket;
+  const tab = bucketMgmt.active;
+  try {
+    if (tab === 'lifecycle') {
+      await api().PutBucketLifecycle(remote, bucket, collectLifecycle());
+      notify('生命周期规则已保存');
+    } else if (tab === 'cors') {
+      await api().PutBucketCors(remote, bucket, collectCors());
+      notify('CORS 规则已保存');
+    } else if (tab === 'website') {
+      await api().PutBucketWebsite(remote, bucket, {
+        indexDocument: document.getElementById('bm-web-index').value.trim(),
+        errorDocument: document.getElementById('bm-web-error').value.trim(),
+      });
+      notify('静态网站配置已保存');
+    } else if (tab === 'encryption') {
+      await api().PutBucketEncryption(remote, bucket, {
+        algorithm: document.getElementById('bm-enc-alg').value,
+        kmsKeyId: document.getElementById('bm-enc-key').value.trim(),
+      });
+      notify('加密配置已保存');
+    } else if (tab === 'lock') {
+      await api().PutObjectLockConfig(remote, bucket, {
+        enabled: document.getElementById('bm-lock-enabled').checked,
+        mode: document.getElementById('bm-lock-mode').value,
+        days: parseInt(document.getElementById('bm-lock-days').value, 10) || 0,
+      });
+      notify('对象锁配置已保存');
+    } else {
+      await api().PutBucketReplication(remote, bucket, document.getElementById('bm-rep-text').value);
+      notify('复制配置已保存');
+    }
+  } catch (err) { notify('保存失败：' + err, true); }
+}
+
+// openObjectAcl 查看 S3 对象 ACL 并提供设为私有/公共只读。
+async function openObjectAcl(remotePath) {
+  let acl;
+  try {
+    acl = await api().GetObjectAcl(remotePath);
+  } catch (err) { notify('读取 ACL 失败：' + err, true); return; }
   const result = await showConfirm({
-    title: '导入 rclone.conf',
-    text: path + String.fromCharCode(10, 10) + '将把文件中的连接合并到当前配置，原有连接不会被删除。',
-    okText: '开始导入',
-    checkboxLabel: '覆盖同名连接',
+    title: '对象访问权限',
+    text: remotePath + String.fromCharCode(10, 10)
+      + '所有者：' + (acl.owner || '未知') + String.fromCharCode(10)
+      + (acl.grants && acl.grants.length ? acl.grants.join(String.fromCharCode(10)) : '（无授权条目）')
+      + String.fromCharCode(10, 10) + '「设为公共只读」将允许任何人读取；点「取消」则设为私有。',
+    okText: '设为公共只读',
     okDanger: false,
   });
-  if (!result.ok) return;
-  setStatus('正在导入 rclone.conf…');
   try {
-    const message = await api().ImportRcloneConfig(path, result.checked);
-    await refresh();
-    notify(message);
-  } catch (err) { notify('导入失败：' + err, true); }
+    if (result.ok) {
+      await api().PutObjectAcl(remotePath, 'public-read');
+      notify('ACL 已设为公共只读');
+    } else {
+      await api().PutObjectAcl(remotePath, 'private');
+      notify('ACL 已设为私有');
+    }
+  } catch (err) { notify('设置 ACL 失败：' + err, true); }
 }
 
 function exportJson() {

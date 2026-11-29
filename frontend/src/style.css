@@ -113,6 +113,42 @@ aside .list-head button { padding: 0 6px; font-size: 12px; line-height: 18px; }
 #connections .conn { border-bottom: none; border-radius: 6px; }
 .conn-sep { height: 1px; background: var(--border); margin: 6px 4px; }
 
+/* 连接搜索与分组 */
+#conn-search {
+  margin: 0 8px 4px;
+  padding: 4px 8px;
+  font-size: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+}
+.conn-group-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  margin-top: 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  cursor: pointer;
+  user-select: none;
+  border-radius: 6px;
+}
+.conn-group-head:hover { background: var(--accent-soft); color: var(--accent-text); }
+.conn-group-head .group-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conn-group-head .group-count { margin-left: auto; font-weight: 400; font-size: 11px; }
+
+/* 桶管理对话框 */
+.bm-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+.bm-tabs button { padding: 4px 12px; font-size: 13px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface); color: var(--text); }
+.bm-tabs button.active { background: var(--accent-soft); color: var(--accent-text); border-color: var(--accent-text); }
+.bm-table { width: 100%; border-collapse: collapse; font-size: 13px; margin-bottom: 6px; }
+.bm-table th, .bm-table td { padding: 4px 6px; text-align: left; border-bottom: 1px solid var(--border); }
+.bm-table input, .bm-table select { width: 100%; min-width: 60px; font-size: 13px; }
+.bm-hint { color: var(--muted); font-size: 12px; margin: 6px 0; }
+
 .conn-popover {
   position: fixed;
   z-index: 60;

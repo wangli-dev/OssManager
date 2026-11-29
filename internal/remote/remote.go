@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -463,87 +462,4 @@ func Names(confPath string) []string {
 // Describe 返回用于错误提示的描述。
 func Describe(name string) string {
 	return fmt.Sprintf("连接 %s", name)
-}
-
-// rawSection 是配置文件中的一段原文，用于导入时尽量保留未识别字段。
-type rawSection struct {
-	name string
-	text string
-}
-
-// splitSections 按 [name] 切分配置原文；第一个段之前的注释不处理。
-func splitSections(data string) []rawSection {
-	lines := strings.Split(strings.ReplaceAll(data, "\r\n", "\n"), "\n")
-	var result []rawSection
-	var current *rawSection
-	var builder strings.Builder
-	flush := func() {
-		if current != nil {
-			current.text = builder.String()
-			result = append(result, *current)
-		}
-		builder.Reset()
-	}
-	for _, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]") {
-			flush()
-			current = &rawSection{name: strings.TrimSpace(trimmed[1 : len(trimmed)-1])}
-			builder.WriteString(line + "\n")
-			continue
-		}
-		if current != nil {
-			builder.WriteString(line + "\n")
-		}
-	}
-	flush()
-	return result
-}
-
-// ImportFile 把另一个 rclone.conf 中的连接合并到当前配置；overwrite 控制同名连接是否覆盖。
-func ImportFile(confPath, sourcePath string, overwrite bool) (int, int, int, error) {
-	if strings.EqualFold(filepath.Clean(confPath), filepath.Clean(sourcePath)) {
-		return 0, 0, 0, errors.New("不能导入当前正在使用的配置文件")
-	}
-	source, err := os.ReadFile(sourcePath)
-	if err != nil {
-		return 0, 0, 0, err
-	}
-	if strings.Contains(string(source), "RCLONE_ENCRYPT_V0:") {
-		return 0, 0, 0, errors.New("加密的 rclone.conf 需要先解密")
-	}
-	currentData, err := vault.ReadFile(confPath)
-	if err != nil && !os.IsNotExist(err) {
-		return 0, 0, 0, err
-	}
-	current := splitSections(string(currentData))
-	byName := map[string]int{}
-	for index, item := range current {
-		byName[strings.ToLower(item.name)] = index
-	}
-	created, updated, skipped := 0, 0, 0
-	for _, item := range splitSections(string(source)) {
-		if item.name == "" {
-			continue
-		}
-		key := strings.ToLower(item.name)
-		if index, exists := byName[key]; exists {
-			if !overwrite {
-				skipped++
-				continue
-			}
-			current[index].text = item.text
-			updated++
-			continue
-		}
-		byName[key] = len(current)
-		current = append(current, item)
-		created++
-	}
-	var builder strings.Builder
-	for _, item := range current {
-		builder.WriteString(strings.TrimRight(item.text, "\n"))
-		builder.WriteString("\n\n")
-	}
-	return created, updated, skipped, vault.WriteFileAtomic(confPath, []byte(builder.String()))
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -38,7 +39,7 @@ import (
 	"OssManager/internal/vault"
 )
 
-const appVersion = "1.5.1"
+const appVersion = "1.6.0"
 
 func logf(format string, args ...interface{}) {
 	_ = os.MkdirAll(config.DataDir(), 0o755)
@@ -430,6 +431,87 @@ func firstOption(values map[string]string, keys ...string) string {
 // List 列出 remote:path 下的对象。
 func (a *App) List(remote string) ([]rclonefs.Entry, error) {
 	return rclonefs.List(a.ctx, a.settings.RcloneConfig, remote)
+}
+
+// ListPage 是一次分页列举结果；Cursor 非空表示还有更多。
+type ListPage struct {
+	Entries []rclonefs.Entry `json:"entries"`
+	Cursor  string           `json:"cursor"`
+}
+
+// isS3TypeRemote 判断连接是否为 S3 兼容类型（type=s3，含 MinIO/阿里云等 provider）。
+func isS3TypeRemote(confPath, name string) bool {
+	return strings.EqualFold(config.RemoteOptions(confPath, name)["type"], "s3")
+}
+
+// splitBucketPrefix 把 bucket/prefix 拆成桶与前缀；prefix 保留尾斜杠。
+func splitBucketPrefix(path string) (string, string) {
+	path = strings.Trim(path, "/")
+	if index := strings.Index(path, "/"); index >= 0 {
+		return path[:index], path[index+1:] + "/"
+	}
+	return path, ""
+}
+
+// ListPaged 分页列举目录：S3 兼容连接走服务端分页（大桶不整桶拉取），
+// 其余连接回退全量列举后按偏移切片。cursor 为空表示从头开始。
+func (a *App) ListPaged(remote string, cursor string, limit int) (ListPage, error) {
+	if limit <= 0 || limit > 1000 {
+		limit = 1000
+	}
+	name := config.RemoteName(remote)
+	rest := ""
+	if index := strings.Index(remote, ":"); index >= 0 {
+		rest = remote[index+1:]
+	}
+	if isS3TypeRemote(a.settings.RcloneConfig, name) {
+		if strings.TrimSpace(rest) == "" {
+			page, err := s3ops.ListBucketsPaged(a.ctx, a.settings.RcloneConfig, name, cursor, limit)
+			if err != nil {
+				return ListPage{}, err
+			}
+			return mapListPage(page), nil
+		}
+		bucket, prefix := splitBucketPrefix(rest)
+		page, err := s3ops.ListPaged(a.ctx, a.settings.RcloneConfig, name, bucket, prefix, cursor, limit)
+		if err != nil {
+			return ListPage{}, err
+		}
+		return mapListPage(page), nil
+	}
+	// 非 S3 连接：全量列举后用整数偏移做游标。
+	entries, err := rclonefs.List(a.ctx, a.settings.RcloneConfig, remote)
+	if err != nil {
+		return ListPage{}, err
+	}
+	offset := 0
+	if cursor != "" {
+		value, parseErr := strconv.Atoi(cursor)
+		if parseErr == nil && value > 0 && value < len(entries) {
+			offset = value
+		}
+	}
+	end := offset + limit
+	next := ""
+	if end < len(entries) {
+		next = strconv.Itoa(end)
+	} else {
+		end = len(entries)
+	}
+	return ListPage{Entries: entries[offset:end], Cursor: next}, nil
+}
+
+func mapListPage(page s3ops.ListPage) ListPage {
+	entries := make([]rclonefs.Entry, 0, len(page.Entries))
+	for _, item := range page.Entries {
+		entries = append(entries, rclonefs.Entry{
+			Name:    item.Name,
+			IsDir:   item.IsDir,
+			Size:    item.Size,
+			ModTime: item.ModTime,
+		})
+	}
+	return ListPage{Entries: entries, Cursor: page.Cursor}
 }
 
 // Search 在当前目录递归搜索对象，供大目录快速定位。
@@ -1157,15 +1239,6 @@ func (a *App) ExportBundle(zipPath string) (string, error) {
 	return "配置包已导出（连接配置含密钥，请妥善保管）", nil
 }
 
-// ImportRcloneConfig 从其他 rclone.conf 合并连接，返回新增/覆盖/跳过数量。
-func (a *App) ImportRcloneConfig(path string, overwrite bool) (string, error) {
-	created, updated, skipped, err := remote.ImportFile(a.settings.RcloneConfig, path, overwrite)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("导入完成：新增 %d 个，覆盖 %d 个，跳过 %d 个", created, updated, skipped), nil
-}
-
 // ImportBundle 导入配置包：成员写回前备份 .bak，随后立即重载设置与传输并发数。
 func (a *App) ImportBundle(zipPath string) (string, error) {
 	if !vault.Unlocked() {
@@ -1448,6 +1521,84 @@ func (a *App) GetBucketVersioning(remoteName, bucket string) (string, error) {
 // SetBucketVersioning 开启或暂停桶版本控制。
 func (a *App) SetBucketVersioning(remoteName, bucket string, enabled bool) error {
 	return s3ops.SetBucketVersioning(a.ctx, a.settings.RcloneConfig, remoteName, bucket, enabled)
+}
+
+// GetBucketLifecycle 返回桶的生命周期规则。
+func (a *App) GetBucketLifecycle(remoteName, bucket string) ([]s3ops.LifecycleRule, error) {
+	return s3ops.GetBucketLifecycle(a.ctx, a.settings.RcloneConfig, remoteName, bucket)
+}
+
+// PutBucketLifecycle 保存桶的生命周期规则。
+func (a *App) PutBucketLifecycle(remoteName, bucket string, rules []s3ops.LifecycleRule) error {
+	return s3ops.PutBucketLifecycle(a.ctx, a.settings.RcloneConfig, remoteName, bucket, rules)
+}
+
+// GetBucketCors 返回桶的 CORS 规则。
+func (a *App) GetBucketCors(remoteName, bucket string) ([]s3ops.CorsRule, error) {
+	return s3ops.GetBucketCors(a.ctx, a.settings.RcloneConfig, remoteName, bucket)
+}
+
+// PutBucketCors 保存桶的 CORS 规则。
+func (a *App) PutBucketCors(remoteName, bucket string, rules []s3ops.CorsRule) error {
+	return s3ops.PutBucketCors(a.ctx, a.settings.RcloneConfig, remoteName, bucket, rules)
+}
+
+// GetBucketWebsite 返回桶的静态网站配置。
+func (a *App) GetBucketWebsite(remoteName, bucket string) (s3ops.BucketWebsite, error) {
+	return s3ops.GetBucketWebsite(a.ctx, a.settings.RcloneConfig, remoteName, bucket)
+}
+
+// PutBucketWebsite 保存桶的静态网站配置。
+func (a *App) PutBucketWebsite(remoteName, bucket string, site s3ops.BucketWebsite) error {
+	return s3ops.PutBucketWebsite(a.ctx, a.settings.RcloneConfig, remoteName, bucket, site)
+}
+
+// GetBucketEncryption 返回桶的默认加密配置。
+func (a *App) GetBucketEncryption(remoteName, bucket string) (s3ops.BucketEncryption, error) {
+	return s3ops.GetBucketEncryption(a.ctx, a.settings.RcloneConfig, remoteName, bucket)
+}
+
+// PutBucketEncryption 保存桶的默认加密配置。
+func (a *App) PutBucketEncryption(remoteName, bucket string, enc s3ops.BucketEncryption) error {
+	return s3ops.PutBucketEncryption(a.ctx, a.settings.RcloneConfig, remoteName, bucket, enc)
+}
+
+// GetObjectLockConfig 返回桶的对象锁配置。
+func (a *App) GetObjectLockConfig(remoteName, bucket string) (s3ops.ObjectLockConfig, error) {
+	return s3ops.GetObjectLockConfig(a.ctx, a.settings.RcloneConfig, remoteName, bucket)
+}
+
+// PutObjectLockConfig 保存桶的对象锁配置。
+func (a *App) PutObjectLockConfig(remoteName, bucket string, lock s3ops.ObjectLockConfig) error {
+	return s3ops.PutObjectLockConfig(a.ctx, a.settings.RcloneConfig, remoteName, bucket, lock)
+}
+
+// GetBucketReplication 返回桶的复制配置 JSON。
+func (a *App) GetBucketReplication(remoteName, bucket string) (string, error) {
+	return s3ops.GetBucketReplication(a.ctx, a.settings.RcloneConfig, remoteName, bucket)
+}
+
+// PutBucketReplication 保存桶的复制配置 JSON。
+func (a *App) PutBucketReplication(remoteName, bucket, text string) error {
+	return s3ops.PutBucketReplication(a.ctx, a.settings.RcloneConfig, remoteName, bucket, text)
+}
+
+// GetObjectAcl 返回对象 ACL 信息。
+func (a *App) GetObjectAcl(remotePath string) (s3ops.ObjectACL, error) {
+	remoteName, bucket, key, err := splitS3Path(remotePath)
+	if err != nil {
+		return s3ops.ObjectACL{}, err
+	}
+	return s3ops.GetObjectAcl(a.ctx, a.settings.RcloneConfig, remoteName, bucket, key)
+}
+
+// PutObjectAcl 用 canned ACL 覆盖对象访问权限。
+func (a *App) PutObjectAcl(remotePath, acl string) error {
+	remoteName, bucket, key, err := splitS3Path(remotePath)
+	if err != nil {
+		return err
+	}
+	return s3ops.PutObjectAcl(a.ctx, a.settings.RcloneConfig, remoteName, bucket, key, acl)
 }
 
 // DirSize 返回目录递归大小（字节），供文件列表自动统计使用。
