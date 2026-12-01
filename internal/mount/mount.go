@@ -38,9 +38,10 @@ type Options struct {
 }
 
 type mountEntry struct {
-	remote string
-	drive  string
-	host   *fuse.FileSystemHost
+	remote  string
+	drive   string
+	host    *fuse.FileSystemHost
+	stopped bool // 已请求过 Unmount：句柄占用超时重试时不再重复调用
 }
 
 // Manager 维护进程内的挂载表。
@@ -117,24 +118,33 @@ func (m *Manager) Mount(ctx context.Context, confPath, remote, drive string, opt
 }
 
 // Unmount 卸载指定盘符并等待盘符释放。
+// 超时不清除管理权：后台进程下一轮会重试，避免盘符变成无人管理的孤儿。
 func (m *Manager) Unmount(drive string) error {
 	key := strings.ToUpper(drive)
 	m.mu.Lock()
 	entry, ok := m.mounts[key]
-	delete(m.mounts, key)
+	needStop := ok && !entry.stopped
+	if needStop {
+		entry.stopped = true
+	}
 	m.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("%s 没有由本程序挂载", drive)
 	}
-	entry.host.Unmount()
+	if needStop {
+		entry.host.Unmount()
+	}
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, err := os.Stat(drive + `\`); err != nil {
+			m.mu.Lock()
+			delete(m.mounts, key) // 盘符确认消失后才移除管理权
+			m.mu.Unlock()
 			return nil
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	return fmt.Errorf("卸载超时，请手动检查 %s", drive)
+	return fmt.Errorf("卸载超时，等待句柄释放后自动重试")
 }
 
 // RenameRemote 更新挂载表中 remote 的连接名，改名后仍能按新名字卸载。

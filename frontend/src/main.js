@@ -14,6 +14,7 @@ const state = {
   selected: null,
   multi: new Set(),
   local: { path: '', entries: [], drives: [], visible: true },
+  detachedMounts: {}, // 已卸载但保留盘符记忆的连接：名称 → 盘符
   filter: '',
   sort: { key: 'name', dir: 1 },
   page: 0,
@@ -1792,6 +1793,7 @@ async function refresh() {
     state.connections = (await api().ListConnections()) || [];
     state.mounts = (await api().ListMounts()) || {};
     try { state.mountStatus = (await api().GetMountStatus()) || []; } catch (err) { state.mountStatus = []; }
+    state.detachedMounts = (await api().ListDetachedMounts()) || {};
     try { state.shares = (await api().NetworkShares()) || []; } catch (err) { state.shares = []; }
     if (state.active && !state.connections.some((c) => c.name === state.active)) {
       state.active = null; state.path = ''; state.entries = [];
@@ -1804,8 +1806,15 @@ async function refresh() {
 }
 
 function mountDriveOf(remote) {
-  const target = String(remote || '').replace(/:$/, '');
-  return Object.keys(state.mounts).find((drive) => String(state.mounts[drive] || '').replace(/:$/, '') === target) || '';
+  // 按连接名（冒号前）匹配：挂载记录的 remote 可能带路径后缀（如 name:/），整串比对会导致盘符不显示。
+  const target = String(remote || '').split(':')[0].trim().toLowerCase();
+  if (!target) return '';
+  return Object.keys(state.mounts).find((drive) => String(state.mounts[drive] || '').split(':')[0].trim().toLowerCase() === target) || '';
+}
+
+// detachedDriveOf 返回连接卸载前记忆的盘符；无记忆返回空。
+function detachedDriveOf(name) {
+  return (state.detachedMounts || {})[String(name || '')] || '';
 }
 
 // mountStatusOf 返回连接对应的后台挂载状态；多条记录时优先返回失败项。
@@ -2110,9 +2119,15 @@ function connectionListHTML() {
   const connHTML = (c) => {
     const drive = mountDriveOf(c.name);
     const status = mountStatusOf(c.name);
+    const lastDrive = detachedDriveOf(c.name);
+    // 徽章四态：挂载中绿色盘符；挂载失败红色提示；已卸载保留记忆灰色盘符（可右键一键重挂）；从未挂载无标记。
     const driveBadge = drive
-      ? `<span class="badge mounted">${esc(drive)}</span>`
-      : (status && status.state === 'error' ? `<span class="badge mount-error" title="${esc(status.error || '挂载失败')}">挂载失败</span>` : '');
+      ? `<span class="badge mounted" title="已挂载">${esc(drive)}</span>`
+      : status && status.state === 'error'
+        ? `<span class="badge mount-error" title="${esc(status.error || '挂载失败')}">挂载失败</span>`
+        : lastDrive
+          ? `<span class="badge detached" title="已卸载，右键可一键挂载回 ${esc(lastDrive)}">${esc(lastDrive)}</span>`
+          : '';
     const active = state.view === 'remote' && state.active === c.name;
     const selected = state.connSelected === 'remote:' + c.name;
     return `<div class="conn${active ? ' active' : ''}${selected ? ' selected' : ''}" data-name="${esc(c.name)}" data-conn-key="remote:${esc(c.name)}" title="双击打开 ${esc(c.displayName || c.name)}">
@@ -2219,7 +2234,7 @@ function bindConnectionList(host) {
         { label: '复制连接配置（含密钥）', action: () => copyConnectionConfig(name) },
         ...(mountStatusOf(name) ? [{ label: '挂载状态：' + mountStatusLabel(name), action: () => showMountStatus(name) }] : []),
         { separator: true },
-        { label: mountDriveOf(name) ? '卸载' : '挂载', action: () => (mountDriveOf(name) ? unmountRemote(name) : mountRemote(name)) },
+        { label: mountDriveOf(name) ? '卸载' : detachedDriveOf(name) ? `挂载到 ${detachedDriveOf(name)}` : '挂载', action: () => (mountDriveOf(name) ? unmountRemote(name) : mountRemote(name)) },
         { separator: true },
         { label: '删除连接', danger: true, action: () => deleteConnection(name) },
       ]);
@@ -3604,6 +3619,14 @@ async function mountActive() {
 // mountRemote 挂载指定连接到盘符；右键菜单不切换当前页签也能挂载。
 async function mountRemote(name) {
   if (!name) { notify('请先选择连接', true); return; }
+  // 一键重挂：卸载时保留了盘符与卷标记忆，直接沿用，不再弹窗选择。
+  const last = detachedDriveOf(name);
+  if (last && !mountDriveOf(name)) {
+    setStatus('正在挂载 ' + name + ' → ' + last + ' …');
+    try { await api().Mount(name, last, connLabel(name)); await refresh(); notify('已挂载到 ' + last); }
+    catch (err) { notify('挂载失败：' + err, true); }
+    return;
+  }
   const drives = (await api().FreeDrives()) || [];
   if (!drives.length) { notify('没有可用盘符', true); return; }
   state.mountTarget = name;

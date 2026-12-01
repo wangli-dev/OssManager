@@ -89,3 +89,32 @@ func TestRenameMountRecords(t *testing.T) {
 		}
 	}
 }
+
+// 卸载保留的记忆：第 4 段 detached 标记读回应还原，写回不丢失；普通记录不带标记。
+func TestDetachedMountRecordsRoundTrip(t *testing.T) {
+	writeTestMounts(t, "ssh-a:/|G:|卷标A|detached\nminio|M:\n")
+	records := ReadMountRecords()
+	want := []MountRecord{
+		{Remote: "ssh-a:/", Drive: "G:", VolumeName: "卷标A", Detached: true},
+		{Remote: "minio:", Drive: "M:"},
+	}
+	if len(records) != len(want) {
+		t.Fatalf("记录条数 = %d, 期望 %d: %+v", len(records), len(want), records)
+	}
+	for index, expected := range want {
+		if records[index] != expected {
+			t.Errorf("第 %d 条 = %+v, 期望 %+v", index, records[index], expected)
+		}
+	}
+	// 写回后文件内容保留 detached 标记，普通记录不受影响。
+	if err := WriteMountRecords(records); err != nil {
+		t.Fatalf("写回失败: %v", err)
+	}
+	content := readTestMounts(t)
+	if !strings.Contains(content, "ssh-a:/|G:|卷标A|detached") {
+		t.Errorf("detached 标记丢失: %q", content)
+	}
+	if strings.Contains(content, "minio|M:|detached") {
+		t.Errorf("普通记录不应带 detached 标记: %q", content)
+	}
+}

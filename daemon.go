@@ -74,21 +74,30 @@ func runMountDaemon() {
 		records := config.ReadMountRecords()
 		desired := map[string]config.MountRecord{}
 		for _, record := range records {
+			if record.Detached {
+				continue // 卸载保留的记忆盘符不自动挂载；盘符仍在管理列表时会因不在 desired 被卸载
+			}
 			desired[strings.ToUpper(record.Drive)] = record
 		}
-		// 记录被删除或换了连接时卸载。
+		// 记录被删除或换了连接时卸载；并行执行，单个慢卸载（句柄占用）不拖累其他盘符。
+		var uwg sync.WaitGroup
 		for drive, remote := range manager.List() {
 			key := strings.ToUpper(drive)
 			record, ok := desired[key]
 			if ok && strings.EqualFold(config.NormalizeRemote(record.Remote), remote) {
 				continue
 			}
-			if err := manager.Unmount(drive); err != nil {
-				daemonLogf("unmount %s err=%v", drive, err)
-			} else {
-				daemonLogf("unmount %s (%s)", drive, remote)
-			}
+			uwg.Add(1)
+			go func(drive, remote string) {
+				defer uwg.Done()
+				if err := manager.Unmount(drive); err != nil {
+					daemonLogf("unmount %s err=%v", drive, err)
+				} else {
+					daemonLogf("unmount %s (%s)", drive, remote)
+				}
+			}(drive, remote)
 		}
+		uwg.Wait()
 		// 挂载缺失的记录；失败后 30 秒重试，避免日志刷屏。
 		// 多个盘并行挂载：单个远端（如外网 VPS）连接超时不拖累其他盘符（Manager.Mount 并发安全）。
 		mounted := manager.List()

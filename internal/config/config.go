@@ -339,6 +339,7 @@ type MountRecord struct {
 	Remote     string
 	Drive      string
 	VolumeName string
+	Detached   bool // 已卸载但保留盘符与卷标记忆，供一键重挂；daemon 跳过此记录
 }
 
 // MountRecordPath 返回挂载记录文件路径。
@@ -415,7 +416,9 @@ func ReadMountRecords() []MountRecord {
 			if len(parts) >= 3 && strings.TrimSpace(parts[2]) != "" {
 				volume = strings.TrimSpace(parts[2])
 			}
-			records = append(records, MountRecord{Remote: remote, Drive: strings.ToUpper(drive), VolumeName: volume})
+			// 第 4 段为 detached 标记，表示已卸载但保留盘符记忆。
+			detached := len(parts) >= 4 && strings.EqualFold(strings.TrimSpace(parts[3]), "detached")
+			records = append(records, MountRecord{Remote: remote, Drive: strings.ToUpper(drive), VolumeName: volume, Detached: detached})
 		}
 	}
 	return records
@@ -482,6 +485,10 @@ func WriteMountRecords(records []MountRecord) error {
 		// 卷标留空时只写两段，保持“未指定”语义，让恢复时能重新按显示名取名。
 		if volume != "" {
 			line += "|" + volume
+		}
+		// 卸载保留的记忆写第 4 段标记，读取时还原。
+		if record.Detached {
+			line += "|detached"
 		}
 		builder.WriteString(line + "\n")
 	}

@@ -202,6 +202,9 @@ func (a *App) restoreMounts() {
 	}
 	drives := make([]string, 0, len(records))
 	for _, record := range records {
+		if record.Detached {
+			continue // 卸载保留的记忆盘符不参与启动恢复
+		}
 		drives = append(drives, record.Drive)
 	}
 	if waitForDrives(drives, 30*time.Second) {
@@ -218,10 +221,14 @@ func (a *App) addMountRecord(remote, drive, volumeName string) {
 		volumeName = a.volumeLabel(remote)
 	}
 	records := config.ReadMountRecords()
-	for _, record := range records {
-		if strings.EqualFold(record.Drive, drive) && config.NormalizeRemote(record.Remote) == remote {
-			return
+	for i, record := range records {
+		if !strings.EqualFold(config.NormalizeRemote(record.Remote), remote) {
+			continue
 		}
+		// 同一挂载路径已存在（含卸载保留的记忆）：覆盖盘符并清除 detached 标记，让 daemon 恢复接管。
+		records[i] = config.MountRecord{Remote: remote, Drive: drive, VolumeName: volumeName}
+		_ = config.WriteMountRecords(records)
+		return
 	}
 	records = append(records, config.MountRecord{Remote: remote, Drive: drive, VolumeName: volumeName})
 	_ = config.WriteMountRecords(records)
@@ -572,9 +579,8 @@ func (a *App) Mount(remote, drive, volumeName string) error {
 	if volumeName == "" {
 		volumeName = a.volumeLabel(remote)
 	}
-	if !existing {
-		a.addMountRecord(remote, drive, volumeName)
-	}
+	// 无论记录是否已存在（含重挂卸载记忆的盘符）都覆盖写入，addMountRecord 会清除 detached 标记。
+	a.addMountRecord(remote, drive, volumeName)
 	if err := ensureMountDaemon(); err != nil {
 		if !existing {
 			a.removeMountRecordByDrive(drive)
@@ -624,7 +630,8 @@ func (a *App) UnmountByRemote(remoteName string) error {
 	for _, record := range config.ReadMountRecords() {
 		if strings.EqualFold(config.RemoteName(record.Remote), target) {
 			drives = append(drives, record.Drive)
-			continue
+			// 卸载改为保留记忆：只标记 detached，盘符与卷标留给一键重挂；删除连接时才真正清除记录。
+			record.Detached = true
 		}
 		kept = append(kept, record)
 	}
@@ -665,6 +672,21 @@ func (a *App) ListMounts() map[string]string {
 		}
 	}
 	return mounts
+}
+
+// ListDetachedMounts 返回已卸载但保留记忆的连接名到盘符映射，供前端显示灰色盘符徽章与一键重挂。
+func (a *App) ListDetachedMounts() map[string]string {
+	result := map[string]string{}
+	for _, record := range config.ReadMountRecords() {
+		if !record.Detached {
+			continue
+		}
+		name := config.RemoteName(record.Remote)
+		if _, exists := result[name]; !exists {
+			result[name] = strings.ToUpper(record.Drive)
+		}
+	}
+	return result
 }
 
 // MountInfo 是一条挂载信息，供编辑连接时回显盘符与卷标。

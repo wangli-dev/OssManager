@@ -146,6 +146,10 @@ export function ListConnections() {
   return window['go']['main']['App']['ListConnections']();
 }
 
+export function ListDetachedMounts() {
+  return window['go']['main']['App']['ListDetachedMounts']();
+}
+
 export function ListLocal(arg1) {
   return window['go']['main']['App']['ListLocal'](arg1);
 }

@@ -81,6 +81,8 @@ export function List(arg1:string):Promise<Array<rclonefs.Entry>>;
 
 export function ListConnections():Promise<Array<config.Connection>>;
 
+export function ListDetachedMounts():Promise<Record<string, string>>;
+
 export function ListLocal(arg1:string):Promise<Array<local.Entry>>;
 
 export function ListMounts():Promise<Record<string, string>>;
