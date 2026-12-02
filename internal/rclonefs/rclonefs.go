@@ -81,7 +81,7 @@ func List(ctx context.Context, confPath, remote string) ([]Entry, error) {
 	for _, entry := range entries {
 		modTime := ""
 		if !entry.ModTime(ctx).IsZero() {
-			modTime = entry.ModTime(ctx).Format("2006-01-02 15:04:05")
+			modTime = entry.ModTime(ctx).Local().Format("2006-01-02 15:04:05")
 		}
 		_, isDir := entry.(fs.Directory)
 		result = append(result, Entry{
@@ -172,7 +172,7 @@ func Search(ctx context.Context, confPath, remote string, options SearchOptions)
 		}
 		modTime := ""
 		if !entry.ModTime(ctx).IsZero() {
-			modTime = entry.ModTime(ctx).Format("2006-01-02 15:04:05")
+			modTime = entry.ModTime(ctx).Local().Format("2006-01-02 15:04:05")
 		}
 		result = append(result, SearchEntry{
 			Entry: Entry{Name: filepath.Base(relative), IsDir: isDir, Size: entry.Size(), ModTime: modTime},
@@ -393,7 +393,7 @@ func ObjectInfo(ctx context.Context, confPath, remotePath string) (map[string]st
 	info := map[string]string{
 		"名称":   obj.Remote(),
 		"大小":   fmt.Sprintf("%d", obj.Size()),
-		"修改时间": obj.ModTime(ctx).Format("2006-01-02 15:04:05"),
+		"修改时间": obj.ModTime(ctx).Local().Format("2006-01-02 15:04:05"),
 	}
 	if typer, ok := obj.(fs.MimeTyper); ok {
 		if mime := typer.MimeType(ctx); mime != "" {

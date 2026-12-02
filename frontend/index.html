@@ -4,6 +4,8 @@
     <meta charset="UTF-8"/>
     <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
     <title>OssManager</title>
+    <!-- 页面一加载就按上次使用的主题着色，界面画出来之前不会先闪一下浅色；实际主题随后由设置校正。 -->
+    <script>try { if (localStorage.getItem('ossmanager.theme') === 'dark') document.documentElement.classList.add('dark'); } catch (err) { /* 忽略 */ }</script>
 </head>
 <body>
 <div id="app"></div>

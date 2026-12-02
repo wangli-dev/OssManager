@@ -42,6 +42,12 @@ type Settings struct {
 	TransferRetries int `json:"transferRetries"`
 	// LockTimeout 是启用主密码后的空闲锁定分钟数，0 表示不自动锁定。
 	LockTimeout int `json:"lockTimeout"`
+	// MountCacheMode 是盘符的写入缓存模式：off、minimal、writes、full，默认 writes。
+	// off 模式只能顺序写入新文件，覆盖、追加文件与保留修改时间都会失败。
+	MountCacheMode string `json:"mountCacheMode"`
+	// MountNetworkMode 为 true 时盘符以网络驱动器方式挂载：系统与文件管理器对网络驱动器不使用回收站，
+	// 按 Delete 即永久删除。默认开启，关闭后恢复为固定磁盘（此时删除会因无法移入回收站而失败）。
+	MountNetworkMode bool `json:"mountNetworkMode"`
 }
 
 // Connection 是 rclone.conf 中一个连接的公开信息，不含密钥。
@@ -71,12 +77,16 @@ func SettingsPath() string {
 
 // LoadSettings 读取设置；首次启动时尝试从 C# 版本迁移 rclone 配置路径。
 func LoadSettings() Settings {
-	value := Settings{Theme: "light", AutoSizeDelay: 5, AutoSizeInterval: 2, AutoUpdate: true, Notifications: true}
+	value := Settings{Theme: "light", AutoSizeDelay: 5, AutoSizeInterval: 2, AutoUpdate: true, Notifications: true, MountNetworkMode: true}
 	if data, err := os.ReadFile(SettingsPath()); err == nil {
 		_ = json.Unmarshal(data, &value)
 		// 旧设置没有通知字段，升级后默认开启。
 		if !strings.Contains(string(data), `"notifications"`) {
 			value.Notifications = true
+		}
+		// 旧设置没有网络驱动器开关，升级后默认开启。
+		if !strings.Contains(string(data), `"mountNetworkMode"`) {
+			value.MountNetworkMode = true
 		}
 	} else if old := legacySettingsPath(); old != "" {
 		if data, err := os.ReadFile(old); err == nil {
@@ -168,6 +178,13 @@ func LoadSettings() Settings {
 	if value.StartupView != "last" {
 		value.StartupView = "home"
 	}
+	// 挂载缓存模式只接受这四个值；旧设置没有该字段时用 writes。
+	switch strings.ToLower(strings.TrimSpace(value.MountCacheMode)) {
+	case "off", "minimal", "writes", "full":
+		value.MountCacheMode = strings.ToLower(strings.TrimSpace(value.MountCacheMode))
+	default:
+		value.MountCacheMode = "writes"
+	}
 	// 数据目录没有设置文件时立即落盘一份，保证配置文件固定与 exe 同目录。
 	if _, err := os.Stat(SettingsPath()); err != nil || value.RcloneConfig != beforePath {
 		_ = SaveSettings(value)
@@ -198,6 +215,45 @@ func SaveSettings(value Settings) error {
 		return err
 	}
 	return os.Rename(tmp, SettingsPath())
+}
+
+// WindowSize 是主窗口的尺寸（像素），主界面在窗口大小变化后保存。
+type WindowSize struct {
+	Width  int `json:"width"`
+	Height int `json:"height"`
+}
+
+// WindowSizePath 返回主窗口尺寸文件路径。
+func WindowSizePath() string {
+	return filepath.Join(DataDir(), "window.json")
+}
+
+// LoadWindowSize 读取上次保存的主窗口尺寸；没有记录或数值无效时返回 false，由调用方使用默认尺寸。
+func LoadWindowSize() (WindowSize, bool) {
+	var size WindowSize
+	data, err := os.ReadFile(WindowSizePath())
+	if err != nil || json.Unmarshal(data, &size) != nil {
+		return WindowSize{}, false
+	}
+	return size, validWindowSize(size.Width, size.Height)
+}
+
+// SaveWindowSize 保存主窗口尺寸，下次启动时窗口直接按该尺寸创建，不会先按默认尺寸出现再跳变。
+// 尺寸无效时不保存，文件里保留上一次的有效值。
+func SaveWindowSize(width, height int) error {
+	if !validWindowSize(width, height) {
+		return nil
+	}
+	data, err := json.Marshal(WindowSize{Width: width, Height: height})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(WindowSizePath(), data, 0o644)
+}
+
+// validWindowSize 判断窗口尺寸是否可用；过小的值来自最小化等状态，不是用户想要的尺寸。
+func validWindowSize(width, height int) bool {
+	return width > 600 && height > 400
 }
 
 // ListConnections 解析 rclone.conf，返回按文件顺序排列的连接列表。

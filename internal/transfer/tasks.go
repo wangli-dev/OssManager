@@ -455,6 +455,29 @@ func TaskByID(id string) (Task, bool) {
 	return snapshotLocked(task), true
 }
 
+// RunningTask 查找未结束（运行、暂停或取消中）且源、目标都与给定值相同的任务。
+// 用于避免同一个文件被重复排队：源按本地路径规则忽略大小写，目标区分大小写。
+// @param source 任务来源，上传时是本地文件或目录
+// @param target 任务目标，上传时是远程目录
+// @return 命中的任务快照与是否找到
+func RunningTask(source, target string) (Task, bool) {
+	taskMu.Lock()
+	defer taskMu.Unlock()
+	for _, id := range taskOrder {
+		task, ok := taskMap[id]
+		if !ok {
+			continue
+		}
+		if task.Status != "running" && task.Status != "canceling" && task.Status != "paused" {
+			continue
+		}
+		if task.Target == target && strings.EqualFold(filepath.Clean(task.Source), filepath.Clean(source)) {
+			return snapshotLocked(task), true
+		}
+	}
+	return Task{}, false
+}
+
 // ClearFinishedTasks 清除已完成、失败与已取消的任务，保留正在运行的。
 func ClearFinishedTasks() {
 	taskMu.Lock()

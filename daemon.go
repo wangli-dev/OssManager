@@ -13,6 +13,9 @@ import (
 
 	"golang.org/x/sys/windows/registry"
 
+	"github.com/rclone/rclone/fs"
+	"github.com/rclone/rclone/fs/log"
+
 	"OssManager/internal/config"
 	"OssManager/internal/mount"
 	"OssManager/internal/singleinstance"
@@ -41,6 +44,18 @@ func runMountDaemon() {
 	}
 	rotateLog(filepath.Join(config.DataDir(), "mount-daemon.log"), 2<<20)
 	settings := config.LoadSettings()
+	// rclone 库日志落盘：盘符里的写入失败、目录读取错误只出现在库日志里，
+	// 后台进程没有控制台，不落盘就无法排查挂载问题。级别用 INFO，避免逐个操作的调试日志撑爆磁盘。
+	ctx := context.Background()
+	rotateLog(filepath.Join(config.DataDir(), "mount-rclone.log"), 2<<20)
+	log.Opt.File = filepath.Join(config.DataDir(), "mount-rclone.log")
+	// 两层都要设置：fs.Debugf 入口按 fs.Config.LogLevel 过滤，slog handler 按 SetLevel 过滤。
+	fs.GetConfig(ctx).LogLevel = fs.LogLevelInfo
+	log.InitLogging()
+	log.Handler.SetLevel(fs.LogLevelToSlog(fs.LogLevelInfo))
+	// 外面再包一层过滤：缓存空闲统计、挂载时的一次性提示等已知无害的日志行不写入文件，
+	// 免得每分钟刷屏把真正的读写错误淹没。
+	fs.SetLogger(mount.QuietLogHandler(log.Handler))
 	if err := vault.Init(config.DataDir()); err != nil {
 		daemonLogf("vault init err=%v", err)
 	}
@@ -51,7 +66,6 @@ func runMountDaemon() {
 	} else {
 		daemonLogf("credentials locked: waiting for unlock in main window")
 	}
-	ctx := context.Background()
 	manager := mount.NewManager()
 	lastAttempt := map[string]time.Time{}
 	lastProblem := map[string]string{}
@@ -146,12 +160,19 @@ func runMountDaemon() {
 					mu.Lock()
 					delete(lastProblem, drive)
 					mu.Unlock()
-					daemonLogf("mount %s %s ok volume=%s", record.Remote, drive, options.VolumeName)
+					daemonLogf("mount %s %s ok volume=%s network=%v", record.Remote, drive, options.VolumeName, options.NetworkMode)
 				}
 			}(drive, record)
 		}
 		// 等本轮并行挂载全部结束再写状态，避免状态跨轮竞态。
 		wg.Wait()
+		// 主界面里上传、删除、改名后会留下刷新请求：丢弃对应盘符的目录缓存，
+		// 让资源管理器下次访问时读到最新的远端目录。
+		for _, name := range mount.TakeRefreshRequests(config.DataDir()) {
+			if count := manager.Refresh(name); count > 0 {
+				daemonLogf("刷新目录缓存 %s（%d 个盘符）", name, count)
+			}
+		}
 		// 把当前挂载结果写到状态文件，主界面据此展示失败原因。
 		mounted = manager.List()
 		statuses := make([]mount.Status, 0, len(desired))

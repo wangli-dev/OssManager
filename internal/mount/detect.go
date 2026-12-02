@@ -1,7 +1,6 @@
 package mount
 
 import (
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -11,7 +10,9 @@ import (
 	"sync"
 	"syscall"
 	"time"
-	"unicode/utf16"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 // External 描述一条由独立 rclone.exe 进程挂载的盘符。
@@ -27,61 +28,57 @@ func hiddenWindow() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000}
 }
 
-// encodeCommand 把 PowerShell 脚本转成 -EncodedCommand 需要的 Base64(UTF-16LE)，
-// 避免脚本中的引号在参数传递时被 Windows 命令行重新转义。
-func encodeCommand(script string) string {
-	units := utf16.Encode([]rune(script))
-	buffer := make([]byte, len(units)*2)
-	for index, unit := range units {
-		buffer[index*2] = byte(unit)
-		buffer[index*2+1] = byte(unit >> 8)
-	}
-	return base64.StdEncoding.EncodeToString(buffer)
-}
-
 // DetectExternal 通过 rclone.exe 进程命令行识别本程序之外的挂载。
-// 没有 rclone.exe 或查询失败时返回空列表，不视为错误。
+// 直接枚举进程读取命令行，不启动 PowerShell，毫秒级完成；没查到或查询失败时返回空列表，不视为错误。
 func DetectExternal() []External {
-	script := "$ErrorActionPreference='SilentlyContinue'; Get-CimInstance Win32_Process -Filter \"Name='rclone.exe'\" | ForEach-Object { \"$($_.ProcessId)`t$($_.CommandLine)\" }"
-	command := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", encodeCommand(script))
-	command.SysProcAttr = hiddenWindow()
-	type result struct{ data []byte }
-	done := make(chan result, 1)
-	go func() {
-		data, _ := command.Output()
-		done <- result{data: data}
-	}()
-	var output []byte
-	select {
-	case value := <-done:
-		output = value.data
-	case <-time.After(6 * time.Second):
-		if command.Process != nil {
-			_ = command.Process.Kill()
-		}
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
 		return nil
 	}
+	defer windows.CloseHandle(snapshot)
 	var entries []External
-	for _, line := range strings.Split(string(output), "\n") {
-		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-		if line == "" {
+	entry := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err := windows.Process32First(snapshot, &entry); err == nil; err = windows.Process32Next(snapshot, &entry) {
+		if !strings.EqualFold(windows.UTF16ToString(entry.ExeFile[:]), "rclone.exe") {
 			continue
 		}
-		fields := strings.SplitN(line, "\t", 2)
-		if len(fields) != 2 {
-			continue
-		}
-		pid, err := strconv.Atoi(strings.TrimSpace(fields[0]))
-		if err != nil {
-			continue
-		}
-		remote, drive, volume, ok := parseMountCommand(fields[1])
+		remote, drive, volume, ok := parseMountCommand(processCommandLine(entry.ProcessID))
 		if !ok {
 			continue
 		}
-		entries = append(entries, External{Drive: drive, Remote: remote, Volume: volume, PID: pid})
+		entries = append(entries, External{Drive: drive, Remote: remote, Volume: volume, PID: int(entry.ProcessID)})
 	}
 	return entries
+}
+
+// unicodeString 对应 Windows 的 UNICODE_STRING；查询进程命令行时，系统在它后面紧跟着写入字符串本体。
+type unicodeString struct {
+	Length        uint16
+	MaximumLength uint16
+	Buffer        uintptr
+}
+
+// processCommandLine 返回进程的命令行；进程已退出、无权读取或系统不支持该查询时返回空。
+func processCommandLine(pid uint32) string {
+	handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(handle)
+	// 命令行最长 32767 个字符，一次分配足够，不必按返回长度再查一次。
+	const header = int(unsafe.Sizeof(unicodeString{})) / 2
+	buffer := make([]uint16, 32768+header)
+	var returned uint32
+	if err := windows.NtQueryInformationProcess(handle, windows.ProcessCommandLineInformation,
+		unsafe.Pointer(&buffer[0]), uint32(len(buffer))*2, &returned); err != nil {
+		return ""
+	}
+	text := (*unicodeString)(unsafe.Pointer(&buffer[0]))
+	length := int(text.Length) / 2
+	if length == 0 || length > len(buffer)-header {
+		return ""
+	}
+	return windows.UTF16ToString(buffer[header : header+length])
 }
 
 // splitArgs 按空格切分命令行，双引号内的空格保留。
@@ -202,7 +199,7 @@ var (
 	externalAt    time.Time
 )
 
-// CachedExternal 返回缓存的进程外挂载，避免每次刷新界面都启动一次 PowerShell。
+// CachedExternal 返回缓存的进程外挂载，20 秒内重复刷新界面不再重新枚举进程。
 func CachedExternal() []External {
 	externalMu.Lock()
 	defer externalMu.Unlock()

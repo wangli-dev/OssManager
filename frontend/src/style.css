@@ -11,7 +11,8 @@
   --selection: #e1effb;
 }
 
-body.dark {
+/* 深色主题：类名设在 body 上；启动时页面头部的内联脚本会先设在 html 上，所以这里两个层级都匹配。 */
+.dark {
   color-scheme: dark;
   --surface: #1e1e1e;
   --card: #252526;
@@ -53,6 +54,8 @@ header {
 .header-right .chip { padding: 4px 10px; background: var(--accent-soft); color: var(--accent-text); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
 .header-right .chip:disabled { opacity: 0.45; cursor: default; }
 .header-right .chip.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+/* 有传输在进行时「传输记录」按钮高亮并显示数量 */
+.header-right #btn-transfer.active { background: var(--accent); color: #fff; border-color: var(--accent); }
 
 header h1 { font-size: 16px; margin: 0 12px 0 0; }
 

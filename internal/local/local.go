@@ -264,6 +264,21 @@ func mountPointsKey(remote string) string {
 	return `Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\##` + value
 }
 
+// SetNetworkLabel 设置网络共享在「此电脑」里显示的名称，效果与在资源管理器里重命名网络驱动器相同。
+// remote 是 \\服务器\共享 形式的路径。
+func SetNetworkLabel(remote, label string) error {
+	label = strings.TrimSpace(label)
+	if label == "" {
+		return nil
+	}
+	key, _, err := registry.CreateKey(registry.CURRENT_USER, mountPointsKey(remote), registry.SET_VALUE)
+	if err != nil {
+		return err
+	}
+	defer key.Close()
+	return key.SetStringValue("_LabelFromReg", label)
+}
+
 // volumeLabel 读取卷标；网络盘无响应时按空处理，避免拖慢界面。
 func volumeLabel(root string) string {
 	type result struct{ text string }

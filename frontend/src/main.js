@@ -106,12 +106,17 @@ function restoreActiveTab() {
 const SESSION_KEY = 'ossmanager.session';
 const WINDOW_KEY = 'ossmanager.windowSize';
 let sessionReady = false;
+// sessionLabels 是上次会话里各页签的显示名：连接列表读到之前，页签先用它显示，而不是内部段名。
+const sessionLabels = {};
+// resumePending 是启动时恢复出的画面；它的目录读取完成之前，列表区保持「加载中」占位。
+let resumePending = null;
 
 function saveSession() {
   if (!sessionReady) return;
   try {
     const tabs = tabOrder.map((name) => ({
       name,
+      label: connLabel(name),
       path: name === state.active ? state.path : (cacheOf(name).path || ''),
     }));
     localStorage.setItem(SESSION_KEY, JSON.stringify({
@@ -126,14 +131,15 @@ function saveSession() {
   } catch (err) { /* 存储失败不影响使用 */ }
 }
 
-// restoreSession 按上次关闭时的页签与视图恢复；无有效会话时返回 false。
+// restoreSession 按上次关闭时的页签与路径摆出首屏，目录内容随后由 loadSessionView 读取；无有效会话时返回 false。
 function restoreSession() {
   let data = null;
   try { data = JSON.parse(localStorage.getItem(SESSION_KEY) || 'null'); } catch (err) { data = null; }
   if (!data) return false;
   (data.tabs || []).forEach((tab) => {
     if (!tab || !tab.name || tabOrder.includes(tab.name)) return;
-    if (!state.connections.some((connection) => connection.name === tab.name)) return;
+    // 连接列表此时还没读到：页签对应的连接是否还在，由随后的 refresh 里的 pruneTabs 校验。
+    sessionLabels[tab.name] = tab.label || '';
     const cached = cacheOf(tab.name);
     cached.path = tab.path || '';
     cached.loaded = false;
@@ -153,21 +159,74 @@ function restoreSession() {
     state.active = data.active;
     state.path = data.activePath || '';
   }
+  if (state.view === 'local') {
+    resumePending = { view: 'local', name: null, path: state.localView.path };
+  } else if (state.active) {
+    resumePending = { view: 'remote', name: state.active, path: state.path };
+  }
   renderTabs();
-  renderConnections();
-  syncTree();
-  if (state.view === 'local') { loadLocalView(state.localView.path); return true; }
-  if (state.active) { loadEntries(); return true; }
-  return false;
+  renderEntries();
+  return true;
 }
 
-function restoreWindowSize() {
+// loadSessionView 读取启动时恢复出的当前页签的目录。
+function loadSessionView() {
+  if (state.view === 'local') loadLocalView(state.localView.path);
+  else if (state.active) loadEntries();
+}
+
+// isResumeTarget 判断当前视图是否仍是启动时恢复出的那个页面。
+function isResumeTarget(target) {
+  if (target.view === 'local') return state.view === 'local' && state.localView.path === target.path;
+  return state.view === 'remote' && state.active === target.name && state.path === target.path;
+}
+
+// renderResumePlaceholder 画出启动时恢复出的页签的路径栏，列表区显示「加载中」。
+function renderResumePlaceholder(target) {
+  const local = target.view === 'local';
+  updateLocalActions();
+  updateRemoteActions();
+  document.getElementById('crumbs').style.display = 'flex';
+  updateAutoSizeButton();
+  applyWindowTitle();
+  renderPager(null);
+  const stat = document.getElementById('filter-stat');
+  if (stat) stat.textContent = '';
+  if (local) renderLocalCrumbs();
+  else renderRemoteCrumbs();
+  showBrowseLoading(local ? target.path : target.name + ':' + target.path);
+}
+
+// resetToWelcome 放弃启动时恢复的画面，回到没有页签的欢迎页。
+function resetToWelcome() {
+  resumePending = null;
+  tabOrder.length = 0;
+  Object.keys(tabCache).forEach((name) => { delete tabCache[name]; });
+  localTabPos = 0;
+  state.active = null;
+  state.path = '';
+  state.entries = [];
+  state.selected = null;
+  state.multi.clear();
+  state.localTab = null;
+  state.view = 'remote';
+  renderTabs();
+  renderEntries();
+}
+
+// restoreWindowSize 把旧版本存在浏览器存储里的窗口尺寸迁移给后端。
+// 现在尺寸由后端保存，并在创建窗口前恢复，启动时不再先按默认尺寸出现再跳变；只有迁移的这一次仍会调整窗口。
+async function restoreWindowSize() {
+  let legacy = null;
   try {
-    const saved = JSON.parse(localStorage.getItem(WINDOW_KEY) || 'null');
-    if (saved && saved.w > 600 && saved.h > 400 && window.runtime && window.runtime.WindowSetSize) {
-      window.runtime.WindowSetSize(saved.w, saved.h);
-    }
+    legacy = JSON.parse(localStorage.getItem(WINDOW_KEY) || 'null');
+    localStorage.removeItem(WINDOW_KEY);
   } catch (err) { /* 忽略 */ }
+  if (!legacy) return;
+  if (legacy.w > 600 && legacy.h > 400 && window.runtime && window.runtime.WindowSetSize) {
+    window.runtime.WindowSetSize(legacy.w, legacy.h);
+  }
+  try { await api().SaveWindowSize(legacy.w, legacy.h); } catch (err) { /* 保存失败时下次按默认尺寸打开 */ }
 }
 
 function bindWindowSize() {
@@ -179,7 +238,8 @@ function bindWindowSize() {
         const size = window.runtime && window.runtime.WindowGetSize ? await window.runtime.WindowGetSize() : null;
         const w = size ? size.w : window.outerWidth;
         const h = size ? size.h : window.outerHeight;
-        localStorage.setItem(WINDOW_KEY, JSON.stringify({ w, h }));
+        // 最小化时读到的是无效尺寸，后端会忽略并保留上一次的有效值。
+        await api().SaveWindowSize(w, h);
       } catch (err) { /* 忽略 */ }
       scheduleEntryLayout();
       updateWindowMaxIcon();
@@ -586,10 +646,11 @@ const ICONS = {
   play: `<svg ${ICON_ATTR}><path d="M5.5 3.5l6 4.5-6 4.5z"/></svg>`,
 };
 
-// connLabel 返回连接在界面上显示的名称：优先 description，其次内部段名。
+// connLabel 返回连接在界面上显示的名称：优先 description，其次内部段名；
+// 连接列表还没读到的启动阶段用上次会话保存的名称。
 function connLabel(name) {
   const conn = state.connections.find((item) => item.name === name);
-  return (conn && (conn.displayName || conn.name)) || name;
+  return (conn && (conn.displayName || conn.name)) || sessionLabels[name] || name;
 }
 
 // ===== 文件列表栏：标题、筛选、排序与列宽 =====
@@ -1202,6 +1263,16 @@ function renderShell() {
       <label>文件管理器（留空自动探测）</label>
       <div class="input-row"><input id="set-filemanager" /><button id="set-filemanager-pick" class="icon-btn" title="选择文件">${ICONS.folderOpen}</button></div>
       <h3>缓存</h3>
+      <label>盘符写入方式</label>
+      <select id="set-mount-cache-mode">
+        <option value="writes">先写本地缓存再上传（推荐，支持覆盖、追加与保留修改时间）</option>
+        <option value="full">读写都走本地缓存（兼容性最高，占用磁盘最多）</option>
+        <option value="minimal">仅边读边写的文件走缓存</option>
+        <option value="off">直接写入远端（只能顺序写入新文件）</option>
+      </select>
+      <p class="hint">修改后对之后新挂载的盘符生效；写入的文件在关闭后后台上传，缓存上限与保留时长见下方设置。</p>
+      <label class="chk"><input type="checkbox" id="set-mount-network" /> 盘符以网络驱动器方式挂载</label>
+      <p class="hint">网络驱动器不使用回收站：在 Pulse、资源管理器等文件管理器里按 Delete 即永久删除，无法从回收站恢复。盘符在「此电脑」的「网络位置」下显示。关闭后恢复为固定磁盘，文件管理器里的删除会因无法移入回收站而失败。修改后对之后新挂载的盘符生效。</p>
       <div class="row">
         <div><label>缓存目录</label><div class="input-row"><input id="set-cache-dir" /><button id="set-cache-dir-pick" class="icon-btn" title="选择目录">${ICONS.folder}</button></div></div>
         <div><label>目录缓存时长</label><input id="set-dir-cache" /></div>
@@ -1715,8 +1786,6 @@ function renderShell() {
 }
 
 async function boot() {
-  renderShell();
-  renderTabs();
   if (window.runtime && window.runtime.EventsOn) {
     window.runtime.EventsOn('mounts-changed', () => { refresh(); });
     window.runtime.EventsOn('vault-changed', () => { refreshVaultState(); });
@@ -1735,39 +1804,61 @@ async function boot() {
   if (window.runtime && window.runtime.OnFileDrop) {
     window.runtime.OnFileDrop((x, y, paths) => { uploadPaths(paths); });
   }
+  // 首屏之前先读完设置与凭据状态，再一次性画出界面：主题、启动画面与页签在窗口出现的同一帧里就位，
+  // 中间不再经过等待，避免先出现空壳或欢迎页再跳到上次的画面。
+  let settingsError = null;
   try {
     state.settings = await api().GetSettings();
     // 启用主密码时先解锁，再读取连接；否则所有需要凭据的操作都会失败。
-    try {
-      state.vault = await api().GetVaultStatus();
-      if (state.vault && state.vault.passwordEnabled && !state.vault.unlocked) {
-        const unlocked = await showUnlockDialog();
-        if (!unlocked) {
-          setStatus('凭据已锁定，输入主密码后才能访问连接', true);
-          await initLocal();
-          sessionReady = true;
-          startSpeedPoll();
-          return;
-        }
+    try { state.vault = await api().GetVaultStatus(); } catch (err) { /* 旧后端没有凭据状态时继续 */ }
+  } catch (err) { settingsError = err; }
+  loadFavorites();
+  // 兼容旧版本：此前隐藏过收藏栏（favHidden=1）时以收起抽屉的方式保留。
+  const savedFavOpen = localStorage.getItem('ossmanager.favOpen');
+  state.favOpen = savedFavOpen === null
+    ? localStorage.getItem('ossmanager.favHidden') !== '1'
+    : savedFavOpen === '1';
+  applyTheme();
+  renderShell();
+  renderTabs();
+  try {
+    if (settingsError) throw settingsError;
+    if (state.vault && state.vault.passwordEnabled && !state.vault.unlocked) {
+      const unlocked = await showUnlockDialog();
+      if (!unlocked) {
+        setStatus('凭据已锁定，输入主密码后才能访问连接', true);
+        await initLocal();
+        sessionReady = true;
+        startSpeedPoll();
+        return;
       }
-    } catch (err) { /* 旧后端没有凭据状态时继续 */ }
-    loadFavorites();
-    // 兼容旧版本：此前隐藏过收藏栏（favHidden=1）时以收起抽屉的方式保留。
-    const savedFavOpen = localStorage.getItem('ossmanager.favOpen');
-    state.favOpen = savedFavOpen === null
-      ? localStorage.getItem('ossmanager.favHidden') !== '1'
-      : savedFavOpen === '1';
-    applyTheme();
-    await refresh();
-    await initLocal();
-    state.treeVisible = localStorage.getItem('ossmanager.treeVisible') === '1';
-    toggleTree(state.treeVisible);
+    }
+    // 按上次会话摆出页签与路径，再读取连接列表：窗口出现时直接是上次的画面，不再先闪欢迎页。
+    const resumed = state.settings && state.settings.startupView === 'last' ? restoreSession() : false;
+    if (!resumed) renderEntries();
+    const localReady = initLocal();
     restoreWindowSize();
     bindWindowSize();
     // 启动时展示连接列表；之后由用户通过边缘手柄收起。
     state.connCollapsed = false;
     applyConnCollapsed();
-    if (state.settings && state.settings.startupView === 'last') restoreSession();
+    // 目录树面板随首屏一起出现，避免稍后插入面板让文件区宽度跳变；
+    // 「此电脑」视图的树依赖盘符列表，等它读完再显示。
+    state.treeVisible = localStorage.getItem('ossmanager.treeVisible') === '1';
+    const treeShown = state.view !== 'local';
+    if (treeShown) toggleTree(state.treeVisible);
+    if (resumed && state.view === 'local') {
+      await localReady;
+      if (resumePending) loadSessionView();
+      await refresh();
+    } else {
+      if (resumed) loadSessionView();
+      // 连接列表读不到时无法校验恢复出的页签，退回欢迎页。
+      const connected = await refresh();
+      if (!connected && resumed) resetToWelcome();
+    }
+    await localReady;
+    if (!treeShown) toggleTree(state.treeVisible);
     sessionReady = true;
     saveSession();
     startSpeedPoll();
@@ -1785,9 +1876,14 @@ async function boot() {
 });
 
 function applyTheme() {
-  document.body.classList.toggle('dark', state.settings && state.settings.theme === 'dark');
+  const dark = !!(state.settings && state.settings.theme === 'dark');
+  document.body.classList.toggle('dark', dark);
+  document.documentElement.classList.toggle('dark', dark);
+  // 主题同时记在本机，下次启动时页面一加载就按它着色。
+  try { localStorage.setItem('ossmanager.theme', dark ? 'dark' : 'light'); } catch (err) { /* 存储失败不影响使用 */ }
 }
 
+// refresh 重新读取连接、挂载与网络共享；连接列表读取失败时返回 false。
 async function refresh() {
   try {
     state.connections = (await api().ListConnections()) || [];
@@ -1802,7 +1898,11 @@ async function refresh() {
     renderConnections();
     renderEntries();
     if (!state.active && state.view !== 'local') setStatus(`共 ${state.connections.length} 个连接`);
-  } catch (err) { setStatus('读取连接失败：' + err, true); }
+    return true;
+  } catch (err) {
+    setStatus('读取连接失败：' + err, true);
+    return false;
+  }
 }
 
 function mountDriveOf(remote) {
@@ -2383,7 +2483,7 @@ async function loadLocalView(path) {
     state.localView.entries = [];
     state.localView.error = String(err);
   }
-  if (state.view === 'local') renderEntries();
+  if (state.view === 'local') { resumePending = null; renderEntries(); }
   saveSession();
   syncTree();
 }
@@ -2574,6 +2674,7 @@ async function loadEntries() {
     // 首页走服务端分页：大目录只取第一页，剩余条目点「加载更多」继续取。
     const page = await api().ListPaged(remote, '', 1000);
     if (seq !== browseSeq || state.active !== reqName) return;
+    resumePending = null;
     state.entries = (page && page.entries) || [];
     state.remoteCursor = (page && page.cursor) || '';
     const c = cacheOf(reqName);
@@ -2591,6 +2692,7 @@ async function loadEntries() {
     }
     // 失败不再渲染空表（看起来像正常），改为列表区显示错误卡片并给出分类提示。
     state.entries = [];
+    resumePending = null;
     const c = cacheOf(reqName);
     c.error = { remote, err }; c.loaded = true;
     renderEntries();
@@ -2767,6 +2869,9 @@ function syncCheckboxes(host, selected, allId) {
 }
 
 function renderEntries() {
+  // 启动恢复的画面在目录读取完成前保持「加载中」占位；视图已被切换则按正常逻辑渲染。
+  if (resumePending && !isResumeTarget(resumePending)) resumePending = null;
+  if (resumePending) { renderResumePlaceholder(resumePending); return; }
   if (state.view === 'local' && state.localTab) { renderLocalView(); return; }
   updateLocalActions();
   updateRemoteActions();
@@ -5056,6 +5161,13 @@ function startSpeedPoll() {
       if (stats.downSpeed > 1) parts.push('↓ ' + fmtSize(stats.downSpeed) + '/s');
       element.textContent = parts.join('  ');
       element.style.display = parts.length ? '' : 'none';
+      // 有传输在进行时在「传输记录」按钮上显示数量，让用户看得出上传已经开始。
+      const button = document.getElementById('btn-transfer');
+      if (button) {
+        const active = stats.active > 0;
+        button.textContent = active ? `传输记录 (${stats.active})` : '传输记录';
+        button.classList.toggle('active', active);
+      }
     } catch (err) { /* 轮询失败忽略 */ }
   }, 1000);
 }
@@ -5589,15 +5701,20 @@ async function uploadPathsTo(paths, targetName, remoteDir, label) {
     notify('检查同名文件失败：' + err, true);
     return;
   }
-  let ok = 0, fail = 0, firstError = '';
+  let ok = 0, fail = 0, skipped = 0, firstError = '';
   for (const path of paths) {
     try { await api().UploadPathWithPolicy(remoteDir, path, policy); ok++; }
-    catch (err) { fail++; if (!firstError) firstError = String(err); }
+    catch (err) {
+      // 同一文件已在传输中时后端会拒绝重复排队，按跳过处理而不是失败。
+      if (String(err).indexOf('正在传输中') >= 0) skipped++;
+      else { fail++; if (!firstError) firstError = String(err); }
+    }
   }
   if (targetName === state.active) await loadEntries();
   else if (tabCache[targetName]) cacheOf(targetName).loaded = false;
   const detail = fail && firstError ? '：' + firstError : '';
-  notify(`上传到 ${label || remoteDir} 完成：成功 ${ok}，失败 ${fail}${detail}`, fail > 0);
+  const skipText = skipped ? `，跳过 ${skipped} 个（已在传输中）` : '';
+  notify(`上传到 ${label || remoteDir} 完成：成功 ${ok}，失败 ${fail}${skipText}${detail}`, fail > 0);
 }
 
 // uploadPaths 把本地文件复制到远程：弹出目标选择框，默认目标为当前页签的目录。
@@ -6348,6 +6465,9 @@ async function openSettings() {
   document.getElementById('set-cache-size').value = s.vfsCacheMaxSize || '';
   document.getElementById('set-cache-age').value = s.vfsCacheMaxAge || '';
   document.getElementById('set-buffer').value = s.bufferSize || '';
+  document.getElementById('set-mount-cache-mode').value = s.mountCacheMode || 'writes';
+  // 该开关默认开启：旧设置里没有这一项时按开启回显。
+  document.getElementById('set-mount-network').checked = s.mountNetworkMode !== false;
   document.getElementById('set-transfers').value = s.maxConcurrentTransfers || 4;
   document.getElementById('set-streams').value = s.downloadStreams || 4;
   document.getElementById('set-page-size').value = s.pageSize || 200;
@@ -6399,6 +6519,8 @@ async function saveSettings(closeAfter = false) {
     vfsCacheMaxSize: document.getElementById('set-cache-size').value.trim(),
     vfsCacheMaxAge: document.getElementById('set-cache-age').value.trim(),
     bufferSize: document.getElementById('set-buffer').value.trim(),
+    mountCacheMode: document.getElementById('set-mount-cache-mode').value,
+    mountNetworkMode: document.getElementById('set-mount-network').checked,
     maxConcurrentTransfers: parseInt(document.getElementById('set-transfers').value, 10) || 4,
     downloadStreams: Math.min(16, Math.max(1, parseInt(document.getElementById('set-streams').value, 10) || 4)),
     pageSize: Math.min(2000, Math.max(20, parseInt(document.getElementById('set-page-size').value, 10) || 200)),

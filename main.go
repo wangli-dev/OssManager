@@ -8,6 +8,7 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/options"
 	"github.com/wailsapp/wails/v2/pkg/options/assetserver"
 
+	"OssManager/internal/config"
 	"OssManager/internal/singleinstance"
 )
 
@@ -35,7 +36,7 @@ func main() {
 	}
 	app := NewApp()
 
-	err = wails.Run(&options.App{
+	appOptions := &options.App{
 		Title:     "OssManager",
 		Frameless: true,
 		Width:     1120,
@@ -52,7 +53,14 @@ func main() {
 		Bind: []interface{}{
 			app,
 		},
-	})
+	}
+	// 按上次保存的尺寸创建窗口：界面启动后再调整，窗口会先按默认尺寸出现再跳变。
+	if size, ok := config.LoadWindowSize(); ok {
+		appOptions.Width = size.Width
+		appOptions.Height = size.Height
+	}
+
+	err = wails.Run(appOptions)
 
 	if err != nil {
 		println("Error:", err.Error())

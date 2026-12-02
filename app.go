@@ -42,7 +42,7 @@ import (
 	"OssManager/internal/vault"
 )
 
-const appVersion = "1.6.0"
+const appVersion = "1.6.1"
 
 func logf(format string, args ...interface{}) {
 	_ = os.MkdirAll(config.DataDir(), 0o755)
@@ -144,6 +144,10 @@ func (a *App) setupTransferHook() {
 	transfer.SetFinishHook(func(task transfer.Task) {
 		if task.Status == "done" {
 			download.AddTask(task.Kind, task.Source, task.Target, task.Total, task.Status, "")
+			// 上传与远程复制改变了远端目录，让对应盘符丢弃旧的目录列表。
+			if task.Direction != "down" {
+				requestMountRefresh(task.Target)
+			}
 			key := task.Kind + "|" + task.Source + "|" + task.Target
 			a.retryMu.Lock()
 			delete(a.retryCount, key)
@@ -188,6 +192,21 @@ func mountOptionsFor(settings config.Settings, remote string) mount.Options {
 		VfsCacheMaxAge:   settings.VfsCacheMaxAge,
 		BufferSize:       settings.BufferSize,
 		UseServerModtime: useServerModtime,
+		CacheMode:        settings.MountCacheMode,
+		NetworkMode:      settings.MountNetworkMode,
+	}
+}
+
+// requestMountRefresh 通知后台挂载进程丢弃连接的目录缓存。
+// 挂载的目录缓存默认保留 12 小时，界面里上传、删除、改名后盘符里仍是旧列表，
+// 用户会以为操作没有生效；这里让盘符在下一次访问时重新读取远端目录。
+// remotePath 可以是连接名或带路径的远程路径，没有对应挂载时后台进程不做任何事。
+func requestMountRefresh(remotePath string) {
+	if strings.TrimSpace(config.RemoteName(remotePath)) == "" {
+		return
+	}
+	if err := mount.RequestRefresh(config.DataDir(), remotePath); err != nil {
+		logf("请求刷新挂载目录缓存失败 remote=%s err=%v", config.RemoteName(remotePath), err)
 	}
 }
 
@@ -349,6 +368,11 @@ func (a *App) SaveSettings(value config.Settings) error {
 		}
 	}
 	return nil
+}
+
+// SaveWindowSize 记录主窗口当前尺寸，下次启动时窗口直接按该尺寸创建。
+func (a *App) SaveWindowSize(width, height int) error {
+	return config.SaveWindowSize(width, height)
 }
 
 // ListConnections 读取 rclone.conf 中的连接，并按保存的顺序排列。
@@ -1202,6 +1226,14 @@ func (a *App) UploadPathWithPolicy(remoteDir, localPath, policy string) error {
 	if err != nil {
 		return err
 	}
+	// 同一文件正在传到同一目录时不重复排队：主窗口没有明显的上传进度，容易把同一个文件再拖一次，
+	// 两个任务同时写同一个对象既浪费带宽，传输记录里也会出现两条。
+	// 检查放在网络调用之后、登记任务之前，两者间隔只有微秒级，两次人工操作不会都落在这个窗口里。
+	if policy == "overwrite" {
+		if _, running := transfer.RunningTask(localPath, remoteDir); running {
+			return fmt.Errorf("%s 正在传输中，已跳过重复上传", name)
+		}
+	}
 	if exists {
 		switch policy {
 		case "skip":
@@ -1450,17 +1482,29 @@ func (a *App) SaveConnectionOrder(names []string) error {
 
 // Mkdir 新建远程目录。
 func (a *App) Mkdir(remotePath string) error {
-	return rclonefs.Mkdir(a.ctx, a.settings.RcloneConfig, remotePath)
+	if err := rclonefs.Mkdir(a.ctx, a.settings.RcloneConfig, remotePath); err != nil {
+		return err
+	}
+	requestMountRefresh(remotePath)
+	return nil
 }
 
 // Move 重命名远程对象。
 func (a *App) Move(oldPath, newPath string) error {
-	return rclonefs.Move(a.ctx, a.settings.RcloneConfig, oldPath, newPath)
+	if err := rclonefs.Move(a.ctx, a.settings.RcloneConfig, oldPath, newPath); err != nil {
+		return err
+	}
+	requestMountRefresh(oldPath)
+	return nil
 }
 
 // Delete 删除远程对象或目录。
 func (a *App) Delete(remotePath string, isDir bool) error {
-	return rclonefs.Delete(a.ctx, a.settings.RcloneConfig, remotePath, isDir)
+	if err := rclonefs.Delete(a.ctx, a.settings.RcloneConfig, remotePath, isDir); err != nil {
+		return err
+	}
+	requestMountRefresh(remotePath)
+	return nil
 }
 
 // DeleteItem 是批量删除中的一项。
@@ -1476,6 +1520,7 @@ func (a *App) DeleteMany(items []DeleteItem) (string, error) {
 	}
 	success, failed := 0, 0
 	var problems []string
+	refreshed := map[string]bool{}
 	for _, item := range items {
 		if err := rclonefs.Delete(a.ctx, a.settings.RcloneConfig, item.Path, item.IsDir); err != nil {
 			failed++
@@ -1483,6 +1528,11 @@ func (a *App) DeleteMany(items []DeleteItem) (string, error) {
 			continue
 		}
 		success++
+		// 同一连接只通知后台挂载进程刷新一次。
+		if name := config.RemoteName(item.Path); !refreshed[name] {
+			refreshed[name] = true
+			requestMountRefresh(item.Path)
+		}
 	}
 	message := fmt.Sprintf("删除完成：成功 %d 个，失败 %d 个", success, failed)
 	if len(problems) > 0 {
@@ -1518,6 +1568,17 @@ func (a *App) MoveMany(items []MoveItem, dstDir string) (string, error) {
 			continue
 		}
 		success++
+	}
+	if success > 0 {
+		// 源目录与目标目录的盘符都需要看到移动后的结果。
+		refreshed := map[string]bool{}
+		for _, item := range items {
+			if name := config.RemoteName(item.Path); !refreshed[name] {
+				refreshed[name] = true
+				requestMountRefresh(item.Path)
+			}
+		}
+		requestMountRefresh(dstDir)
 	}
 	message := fmt.Sprintf("移动完成：成功 %d 个，失败 %d 个", success, failed)
 	if len(problems) > 0 {
@@ -1585,12 +1646,20 @@ func (a *App) ListVersions(remoteName, bucket, prefix string) ([]s3ops.ObjectVer
 
 // RestoreVersion 把历史版本恢复为新的当前版本。
 func (a *App) RestoreVersion(remoteName, bucket, key, versionID string) error {
-	return s3ops.RestoreVersion(a.ctx, a.settings.RcloneConfig, remoteName, bucket, key, versionID)
+	if err := s3ops.RestoreVersion(a.ctx, a.settings.RcloneConfig, remoteName, bucket, key, versionID); err != nil {
+		return err
+	}
+	requestMountRefresh(remoteName)
+	return nil
 }
 
-// DeleteVersion 删除指定历史版本。
+// DeleteVersion 删除指定历史版本；删掉的是最新版本时当前对象会变成上一版本。
 func (a *App) DeleteVersion(remoteName, bucket, key, versionID string) error {
-	return s3ops.DeleteVersion(a.ctx, a.settings.RcloneConfig, remoteName, bucket, key, versionID)
+	if err := s3ops.DeleteVersion(a.ctx, a.settings.RcloneConfig, remoteName, bucket, key, versionID); err != nil {
+		return err
+	}
+	requestMountRefresh(remoteName)
+	return nil
 }
 
 // GetBucketVersioning 返回桶版本控制状态。
@@ -1884,7 +1953,11 @@ func (a *App) DownloadFolder(remoteDir, localDir string) error {
 
 // CreateBucket 新建桶。
 func (a *App) CreateBucket(remoteName, bucket string) error {
-	return policy.CreateBucket(a.ctx, a.settings.RcloneConfig, remoteName, bucket)
+	if err := policy.CreateBucket(a.ctx, a.settings.RcloneConfig, remoteName, bucket); err != nil {
+		return err
+	}
+	requestMountRefresh(remoteName)
+	return nil
 }
 
 // UpdateInfo 是更新检查结果。

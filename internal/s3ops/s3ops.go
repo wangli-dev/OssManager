@@ -781,9 +781,10 @@ func copySource(bucket, key, versionID string) string {
 	return source
 }
 
+// formatTime 把 S3 返回的时间（UTC）转成本机时区后格式化，供文件列表展示。
 func formatTime(value *time.Time) string {
 	if value == nil {
 		return ""
 	}
-	return value.Format("2006-01-02 15:04:05")
+	return value.Local().Format("2006-01-02 15:04:05")
 }
