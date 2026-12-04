@@ -16,6 +16,8 @@ import (
 var assets embed.FS
 
 func main() {
+	// 旧版本把日志、状态与缓存直接写在程序目录下，这里先归入分类子目录，之后各处按新路径读写。
+	config.MigrateLayout()
 	if len(os.Args) > 1 && os.Args[1] == "--autotest" {
 		runAutotest()
 		return

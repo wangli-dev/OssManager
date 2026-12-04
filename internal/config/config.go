@@ -133,7 +133,7 @@ func LoadSettings() Settings {
 		value.Theme = "light"
 	}
 	if strings.TrimSpace(value.CacheDirectory) == "" {
-		value.CacheDirectory = executableDir()
+		value.CacheDirectory = CacheDir()
 	}
 	if value.MaxConcurrentTransfers <= 0 {
 		value.MaxConcurrentTransfers = 4
@@ -192,15 +192,6 @@ func LoadSettings() Settings {
 	return value
 }
 
-// executableDir 返回当前程序所在目录，作为默认缓存目录。
-func executableDir() string {
-	exe, err := os.Executable()
-	if err != nil {
-		return ""
-	}
-	return filepath.Dir(exe)
-}
-
 // SaveSettings 原子保存设置。
 func SaveSettings(value Settings) error {
 	if err := os.MkdirAll(DataDir(), 0o755); err != nil {
@@ -225,7 +216,7 @@ type WindowSize struct {
 
 // WindowSizePath 返回主窗口尺寸文件路径。
 func WindowSizePath() string {
-	return filepath.Join(DataDir(), "window.json")
+	return filepath.Join(StateDir(), "window.json")
 }
 
 // LoadWindowSize 读取上次保存的主窗口尺寸；没有记录或数值无效时返回 false，由调用方使用默认尺寸。
@@ -400,13 +391,13 @@ type MountRecord struct {
 
 // MountRecordPath 返回挂载记录文件路径。
 func MountRecordPath() string {
-	return filepath.Join(DataDir(), "mounts.txt")
+	return filepath.Join(StateDir(), "mounts.txt")
 }
 
 // mountRecordSources 返回挂载记录的读取顺序：新文件优先，其次旧版本留下的文件。
 func mountRecordSources() []string {
 	var result []string
-	result = append(result, MountRecordPath(), filepath.Join(DataDir(), "rclone-mounts.txt"))
+	result = append(result, MountRecordPath(), filepath.Join(StateDir(), "rclone-mounts.txt"))
 	for _, name := range []string{"mounts.txt", "rclone-mounts.txt"} {
 		if legacy := legacyFile(name); legacy != "" {
 			result = append(result, legacy)
@@ -552,7 +543,7 @@ func WriteMountRecords(records []MountRecord) error {
 		return err
 	}
 	// 新文件写入成功后移除旧版本记录，避免删除后又被旧文件读回来。
-	_ = os.Remove(filepath.Join(DataDir(), "rclone-mounts.txt"))
+	_ = os.Remove(filepath.Join(StateDir(), "rclone-mounts.txt"))
 	for _, name := range []string{"OssManager", "RcloneOssManager"} {
 		if dir := os.Getenv("LOCALAPPDATA"); dir != "" {
 			_ = os.Remove(filepath.Join(dir, name, "rclone-mounts.txt"))
@@ -563,7 +554,7 @@ func WriteMountRecords(records []MountRecord) error {
 
 // OrderPath 返回连接排序文件路径。
 func OrderPath() string {
-	return filepath.Join(DataDir(), "connection-order.txt")
+	return filepath.Join(StateDir(), "connection-order.txt")
 }
 
 // ReadOrder 读取连接排序；新目录没有时回退读取旧用户目录。

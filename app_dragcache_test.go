@@ -2,7 +2,7 @@ package main
 
 // DragOutFiles 缓存清理的单元测试：
 // go test 运行时 os.Executable 指向临时目录里的测试二进制，
-// config.DataDir() 因此落在临时目录，可直接验证 cleanupDragCache 的行为。
+// config.CacheDir() 因此落在临时目录，可直接验证 cleanupDragCache 的行为。
 
 import (
 	"os"
@@ -14,7 +14,7 @@ import (
 )
 
 func TestCleanupDragCache(t *testing.T) {
-	root := filepath.Join(config.DataDir(), "drag-cache")
+	root := filepath.Join(config.CacheDir(), "drag-cache")
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		t.Fatalf("创建 drag-cache 失败：%v", err)
 	}

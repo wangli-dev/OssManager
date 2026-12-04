@@ -27,8 +27,7 @@ import (
 const mountDaemonMutex = "OssManagerMountDaemon"
 
 func daemonLogf(format string, args ...interface{}) {
-	_ = os.MkdirAll(config.DataDir(), 0o755)
-	file, err := os.OpenFile(filepath.Join(config.DataDir(), "mount-daemon.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	file, err := os.OpenFile(filepath.Join(config.LogDir(), "mount-daemon.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return
 	}
@@ -42,13 +41,13 @@ func runMountDaemon() {
 	if err != nil || !acquired {
 		return
 	}
-	rotateLog(filepath.Join(config.DataDir(), "mount-daemon.log"), 2<<20)
+	rotateLog(filepath.Join(config.LogDir(), "mount-daemon.log"), 2<<20)
 	settings := config.LoadSettings()
 	// rclone 库日志落盘：盘符里的写入失败、目录读取错误只出现在库日志里，
 	// 后台进程没有控制台，不落盘就无法排查挂载问题。级别用 INFO，避免逐个操作的调试日志撑爆磁盘。
 	ctx := context.Background()
-	rotateLog(filepath.Join(config.DataDir(), "mount-rclone.log"), 2<<20)
-	log.Opt.File = filepath.Join(config.DataDir(), "mount-rclone.log")
+	rotateLog(filepath.Join(config.LogDir(), "mount-rclone.log"), 2<<20)
+	log.Opt.File = filepath.Join(config.LogDir(), "mount-rclone.log")
 	// 两层都要设置：fs.Debugf 入口按 fs.Config.LogLevel 过滤，slog handler 按 SetLevel 过滤。
 	fs.GetConfig(ctx).LogLevel = fs.LogLevelInfo
 	log.InitLogging()
@@ -168,7 +167,7 @@ func runMountDaemon() {
 		wg.Wait()
 		// 主界面里上传、删除、改名后会留下刷新请求：丢弃对应盘符的目录缓存，
 		// 让资源管理器下次访问时读到最新的远端目录。
-		for _, name := range mount.TakeRefreshRequests(config.DataDir()) {
+		for _, name := range mount.TakeRefreshRequests(config.StateDir()) {
 			if count := manager.Refresh(name); count > 0 {
 				daemonLogf("刷新目录缓存 %s（%d 个盘符）", name, count)
 			}

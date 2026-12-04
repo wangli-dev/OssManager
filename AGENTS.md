@@ -4,7 +4,7 @@
 
 ## 项目概述
 
-OssManager：基于 Go + Wails v2 + 内置 rclone 内核的 Windows OSS / S3 / MinIO 连接管理器（桌面 GUI）。可管理对象存储连接、挂载为本地盘符（WinFsp）、浏览/上传/下载、Bucket Policy 管理、JSON 导入导出。单 exe 绿色便携版，配置（`settings.json`、`ossManage.conf`、缓存、日志）均写在 exe 同目录。
+OssManager：基于 Go + Wails v2 + 内置 rclone 内核的 Windows OSS / S3 / MinIO 连接管理器（桌面 GUI）。可管理对象存储连接、挂载为本地盘符（WinFsp）、浏览/上传/下载、Bucket Policy 管理、JSON 导入导出。单 exe 绿色便携版，配置（`settings.json`、`ossManage.conf`、`vault.json`）写在 exe 同目录，日志、运行时记录与缓存分别放在 `logs`、`data`、`cache` 子目录。
 
 - 技术栈：Go 1.26 + Wails v2.17.1 + rclone v1.76.0（作为库静态链接）+ cgofuse/WinFsp；前端 Vite 7 + 原生 JS（无框架）
 - 运行平台：仅 Windows 10/11 amd64，构建需 CGO（MinGW-w64 gcc）+ WinFsp SDK
@@ -47,7 +47,7 @@ cd frontend; npm install; npm run dev
 - `wails build -s` 不会重建 `frontend/dist`，直接构建会把旧界面打进 exe —— 必须先 `npm run build`（build.ps1 已处理并校验内嵌 `index-*.js`）
 - 运行中的 OssManager 进程占用 exe 会导致构建报 "Cannot create a file when that file exists"，先结束进程再构建
 - `wails generate module` 在 Windows + cmount 下报错，无法自动再生 bindings；只做提醒不阻塞（build.ps1 有漂移检测）
-- 日志轮转：`go.log` >2MB、`rclone-lib.log` >5MB 启动时轮转为 `.1`
+- 日志轮转：`logs\go.log` >2MB、`logs\rclone-lib.log` >5MB 启动时轮转为 `.1`，超过 7 天的轮转文件自动删除
 - `settings.json` ACL 已收紧（仅 SYSTEM + 当前用户），改配置读写逻辑时勿破坏
 - 部署后须经 explorer 代理启动（`Start-Process explorer.exe -ArgumentList '...\OssManager.exe'`），盘符才在资源管理器可见
 - 本地挂载增强：后台 daemon 并行挂载（原上游串行），改动挂载逻辑时注意 daemon.go 与 internal/mount 两处

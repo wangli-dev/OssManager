@@ -31,7 +31,7 @@ const maxRecords = 500
 var mu sync.Mutex
 
 func historyPath() string {
-	return filepath.Join(config.DataDir(), "downloads.json")
+	return filepath.Join(config.StateDir(), "downloads.json")
 }
 
 func readLocked() []Record {

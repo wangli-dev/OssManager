@@ -13,8 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	goruntime "runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -45,8 +45,7 @@ import (
 const appVersion = "1.6.1"
 
 func logf(format string, args ...interface{}) {
-	_ = os.MkdirAll(config.DataDir(), 0o755)
-	f, err := os.OpenFile(filepath.Join(config.DataDir(), "go.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(filepath.Join(config.LogDir(), "go.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return
 	}
@@ -109,15 +108,15 @@ func (a *App) startup(ctx context.Context) {
 		}
 	}
 	transfer.SetConcurrency(a.settings.MaxConcurrentTransfers)
-	if err := transfer.LoadState(filepath.Join(config.DataDir(), "transfer-state.json")); err != nil {
+	if err := transfer.LoadState(filepath.Join(config.StateDir(), "transfer-state.json")); err != nil {
 		logf("load transfer state err=%v", err)
 	}
 	a.setupTransferHook()
 	// 日志轮转：调试日志长期运行会累积到十几 MB，启动时超限就改名为 .1。
-	rotateLog(filepath.Join(config.DataDir(), "go.log"), 2<<20)
-	rotateLog(filepath.Join(config.DataDir(), "rclone-lib.log"), 5<<20)
+	rotateLog(filepath.Join(config.LogDir(), "go.log"), 2<<20)
+	rotateLog(filepath.Join(config.LogDir(), "rclone-lib.log"), 5<<20)
 	// rclone 库运行日志落盘：挂载会话断线、目录列表失败等错误此前静默丢失，无法排查。
-	log.Opt.File = filepath.Join(config.DataDir(), "rclone-lib.log")
+	log.Opt.File = filepath.Join(config.LogDir(), "rclone-lib.log")
 	// 两层都要设置：fs.Debugf 入口按 fs.Config.LogLevel 过滤，slog handler 按 SetLevel 过滤。
 	// 默认 INFO；设置页打开「调试日志」才是 Debug（重启后生效），避免日志快速增长。
 	level := fs.LogLevelInfo
@@ -205,7 +204,7 @@ func requestMountRefresh(remotePath string) {
 	if strings.TrimSpace(config.RemoteName(remotePath)) == "" {
 		return
 	}
-	if err := mount.RequestRefresh(config.DataDir(), remotePath); err != nil {
+	if err := mount.RequestRefresh(config.StateDir(), remotePath); err != nil {
 		logf("请求刷新挂载目录缓存失败 remote=%s err=%v", config.RemoteName(remotePath), err)
 	}
 }
@@ -1085,7 +1084,7 @@ func (a *App) DragOutFiles(remotePaths []string) (string, error) {
 	}
 	// 顺手回收超过 24 小时的历史残留（后台执行，不阻塞起拖）。
 	go cleanupDragCache()
-	cache := filepath.Join(config.DataDir(), "drag-cache", fmt.Sprintf("%d", time.Now().UnixNano()))
+	cache := filepath.Join(config.CacheDir(), "drag-cache", fmt.Sprintf("%d", time.Now().UnixNano()))
 	var localPaths []string
 	for _, rp := range remotePaths {
 		local, err := transfer.Download(a.ctx, a.settings.RcloneConfig, rp, cache)
@@ -1115,7 +1114,7 @@ func (a *App) DragOutFiles(remotePaths []string) (string, error) {
 // cleanupDragCache 删除 drag-cache 下超过 24 小时的残留目录；
 // 拖拽成功落盘的目录不能当场删（外壳可能仍在异步复制），只能靠这里延时回收。
 func cleanupDragCache() {
-	root := filepath.Join(config.DataDir(), "drag-cache")
+	root := filepath.Join(config.CacheDir(), "drag-cache")
 	entries, err := os.ReadDir(root)
 	if err != nil {
 		return
@@ -1137,7 +1136,7 @@ func cleanupDragCache() {
 
 // CopyRemoteToClipboard 下载远程对象到临时目录并写入剪贴板。
 func (a *App) CopyRemoteToClipboard(remotePath string) (string, error) {
-	local, err := transfer.Download(a.ctx, a.settings.RcloneConfig, remotePath, filepath.Join(config.DataDir(), "clipboard"))
+	local, err := transfer.Download(a.ctx, a.settings.RcloneConfig, remotePath, filepath.Join(config.CacheDir(), "clipboard"))
 	if err != nil {
 		return "", err
 	}
@@ -1333,7 +1332,7 @@ func (a *App) ExportBundle(zipPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	tempConfig := filepath.Join(config.DataDir(), "export-config.tmp")
+	tempConfig := filepath.Join(config.StateDir(), "export-config.tmp")
 	if err := os.WriteFile(tempConfig, data, 0o600); err != nil {
 		return "", err
 	}
@@ -1426,13 +1425,13 @@ func (a *App) GetAbout() AboutInfo {
 		RcloneVersion: fs.VersionTag,
 		ConfigPath:    a.settings.RcloneConfig,
 		DataDir:       config.DataDir(),
-		LogPath:       filepath.Join(config.DataDir(), "go.log"),
+		LogPath:       filepath.Join(config.LogDir(), "go.log"),
 	}
 }
 
 // GetLog 返回最近的运行日志，只读取文件尾部避免大日志占用内存。
 func (a *App) GetLog() string {
-	file, err := os.Open(filepath.Join(config.DataDir(), "go.log"))
+	file, err := os.Open(filepath.Join(config.LogDir(), "go.log"))
 	if err != nil {
 		return ""
 	}
@@ -1800,7 +1799,7 @@ func (a *App) UploadFolder(remoteDir, localDir string) error {
 
 // PreviewRemote 下载对象到临时目录并用系统默认程序打开。
 func (a *App) PreviewRemote(remotePath string) (string, error) {
-	local, err := transfer.Download(a.ctx, a.settings.RcloneConfig, remotePath, filepath.Join(config.DataDir(), "preview"))
+	local, err := transfer.Download(a.ctx, a.settings.RcloneConfig, remotePath, filepath.Join(config.CacheDir(), "preview"))
 	if err != nil {
 		return "", err
 	}
@@ -1821,7 +1820,7 @@ const previewLimit = 24 << 20
 
 // PreviewData 下载对象并以 base64 返回，供界面内嵌预览图片、文本、PDF 与音视频。
 func (a *App) PreviewData(remotePath string) (PreviewData, error) {
-	local, err := transfer.Download(a.ctx, a.settings.RcloneConfig, remotePath, filepath.Join(config.DataDir(), "preview"))
+	local, err := transfer.Download(a.ctx, a.settings.RcloneConfig, remotePath, filepath.Join(config.CacheDir(), "preview"))
 	if err != nil {
 		return PreviewData{}, err
 	}
@@ -1862,7 +1861,7 @@ type TextFile struct {
 
 // ReadObjectText 下载对象并作为文本返回，超过 2MB 拒绝。
 func (a *App) ReadObjectText(remotePath string) (TextFile, error) {
-	local, err := transfer.Download(a.ctx, a.settings.RcloneConfig, remotePath, filepath.Join(config.DataDir(), "edit"))
+	local, err := transfer.Download(a.ctx, a.settings.RcloneConfig, remotePath, filepath.Join(config.CacheDir(), "edit"))
 	if err != nil {
 		return TextFile{}, err
 	}

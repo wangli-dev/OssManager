@@ -20,7 +20,7 @@ type Status struct {
 }
 
 func statusPath() string {
-	return filepath.Join(config.DataDir(), "mount-status.json")
+	return filepath.Join(config.StateDir(), "mount-status.json")
 }
 
 // WriteStatus 原子写入后台挂载状态。
