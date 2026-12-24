@@ -4,7 +4,7 @@
 
 ## 项目概述
 
-OssManager：基于 Go + Wails v2 + 内置 rclone 内核的 Windows OSS / S3 / MinIO 连接管理器（桌面 GUI）。可管理对象存储连接、挂载为本地盘符（WinFsp）、浏览/上传/下载、Bucket Policy 管理、JSON 导入导出。单 exe 绿色便携版，配置（`settings.json`、`ossManage.conf`、`vault.json`）写在 exe 同目录，日志、运行时记录与缓存分别放在 `logs`、`data`、`cache` 子目录。
+OssManager：基于 Go + Wails v2 + 内置 rclone 内核的 Windows OSS / S3 / MinIO 连接管理器（桌面 GUI）。可管理对象存储连接、挂载为本地盘符（WinFsp）、浏览/上传/下载、Bucket Policy 管理、JSON 导入导出。单 exe 分发，数据默认写入用户目录 `%LOCALAPPDATA%\OssManager`（`settings.json`、`ossManage.conf`、`vault.json`），日志、运行时记录与缓存分别放在其下 `logs`、`data`、`cache` 子目录；旧版 exe 同目录的数据在启动时自动迁移。
 
 - 技术栈：Go 1.26 + Wails v2.17.1 + rclone v1.76.0（作为库静态链接）+ cgofuse/WinFsp；前端 Vite 7 + 原生 JS（无框架）
 - 运行平台：仅 Windows 10/11 amd64，构建需 CGO（MinGW-w64 gcc）+ WinFsp SDK
@@ -19,7 +19,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1 [-Deploy]
 # Go 测试
 go test ./...
 
-# 冒烟自检（无界面，验证连接列表/浏览/策略/挂载/卸载，结果写 exe 目录 go.log）
+# 冒烟自检（无界面，验证连接列表/浏览/策略/挂载/卸载，结果写数据目录 logs\go.log）
 .\OssManager.exe --autotest            # 默认连接
 .\OssManager.exe --autotest <连接名>   # 指定连接
 

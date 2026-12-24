@@ -1,6 +1,7 @@
 package singleinstance
 
 import (
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -26,16 +27,22 @@ func Acquire(name string) (bool, error) {
 	return true, nil
 }
 
-// Activate 按窗口标题查找已运行实例，恢复并置前；失败时静默返回。
-func Activate(title string) {
+// Activate 按窗口标题查找已运行实例，恢复并置前；新实例可能仍在创建窗口，短暂重试。
+// @param title 主窗口标题
+// @return 是否找到并激活已有窗口
+func Activate(title string) bool {
 	pointer, err := windows.UTF16PtrFromString(title)
 	if err != nil {
-		return
+		return false
 	}
-	handle, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(pointer)))
-	if handle == 0 {
-		return
+	for attempt := 0; attempt < 15; attempt++ {
+		handle, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(pointer)))
+		if handle != 0 {
+			procShowWindow.Call(handle, 9)
+			procSetForegroundWindow.Call(handle)
+			return true
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
-	procShowWindow.Call(handle, 9)
-	procSetForegroundWindow.Call(handle)
+	return false
 }

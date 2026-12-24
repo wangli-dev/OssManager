@@ -42,7 +42,7 @@ import (
 	"OssManager/internal/vault"
 )
 
-const appVersion = "1.6.1"
+const appVersion = "1.6.2"
 
 func logf(format string, args ...interface{}) {
 	f, err := os.OpenFile(filepath.Join(config.LogDir(), "go.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
@@ -2036,7 +2036,7 @@ func compareVersion(left, right string) int {
 	return 0
 }
 
-// DownloadUpdate 在后台下载新版本到程序目录并登记，不退出程序；安装由 ApplyUpdate 触发。
+// DownloadUpdate 在后台下载新版本到用户数据目录并登记，不退出程序；安装由 ApplyUpdate 触发。
 func (a *App) DownloadUpdate(url, version, notes string) error {
 	if url == "" {
 		return fmt.Errorf("没有可下载的更新包")

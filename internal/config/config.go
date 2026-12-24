@@ -58,12 +58,13 @@ type Connection struct {
 	Endpoint    string `json:"endpoint"`
 }
 
-// DataDir 返回本程序的用户数据目录。
+// DataDir 返回本程序的用户数据目录（默认 %LOCALAPPDATA%\OssManager）。
+// exe 所在目录只保留程序本身；旧的便携版数据在启动时自动迁移到这里。
 func DataDir() string {
-	if exe, err := os.Executable(); err == nil {
-		return filepath.Dir(exe)
-	}
 	if dir := os.Getenv("LOCALAPPDATA"); dir != "" {
+		return filepath.Join(dir, "OssManager")
+	}
+	if dir, err := os.UserConfigDir(); err == nil {
 		return filepath.Join(dir, "OssManager")
 	}
 	home, _ := os.UserHomeDir()
@@ -129,6 +130,8 @@ func LoadSettings() Settings {
 	// 老版本使用 rclone.conf：自动复制为程序自己的 ossManage.conf，后续不再依赖 rclone 目录。
 	beforePath := value.RcloneConfig
 	value.RcloneConfig = migrateConfigPath(value.RcloneConfig)
+	// 首次启动自动创建空的连接配置文件，避免新环境读取连接时报找不到文件。
+	ensureConfigFile(value.RcloneConfig)
 	if value.Theme != "dark" {
 		value.Theme = "light"
 	}
@@ -185,7 +188,7 @@ func LoadSettings() Settings {
 	default:
 		value.MountCacheMode = "writes"
 	}
-	// 数据目录没有设置文件时立即落盘一份，保证配置文件固定与 exe 同目录。
+	// 数据目录没有设置文件时立即落盘一份，保证设置文件固定在用户数据目录。
 	if _, err := os.Stat(SettingsPath()); err != nil || value.RcloneConfig != beforePath {
 		_ = SaveSettings(value)
 	}
@@ -325,18 +328,37 @@ func RemoteOptions(confPath, name string) map[string]string {
 }
 
 func defaultRcloneConfig() string {
-	// 连接配置固定放在程序目录，名称使用本项目自己的 ossManage.conf。
+	// 连接配置默认放在用户数据目录，名称使用本项目自己的 ossManage.conf。
 	return filepath.Join(DataDir(), "ossManage.conf")
 }
 
-// migrateConfigPath 把旧的 rclone.conf 复制为 ossManage.conf 并改用新路径；
-// 非 rclone.conf 的自定义路径保持不变。
+// ensureConfigFile 确保连接配置文件存在；不存在时创建上级目录与空文件。
+// 用户已指定且存在的配置路径保持原样，不写入任何内容。
+// @param path 连接配置文件路径
+func ensureConfigFile(path string) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return
+	}
+	_ = os.WriteFile(path, nil, 0o600)
+}
+
+// migrateConfigPath 把旧版本默认的 rclone 配置（%APPDATA%\rclone\rclone.conf）复制为
+// 用户数据目录下的 ossManage.conf 并改用新路径；用户在设置里指定的其它路径直接使用。
+// @param path 设置中保存的连接配置路径
+// @return 迁移后实际使用的连接配置路径
 func migrateConfigPath(path string) string {
 	value := strings.TrimSpace(path)
 	if value == "" || strings.EqualFold(filepath.Base(value), "ossManage.conf") {
 		return value
 	}
-	if !strings.EqualFold(filepath.Base(value), "rclone.conf") {
+	if !isLegacyDefaultRcloneConfig(value) {
 		return value
 	}
 	target := filepath.Join(DataDir(), "ossManage.conf")
@@ -350,10 +372,31 @@ func migrateConfigPath(path string) string {
 	if err := os.MkdirAll(DataDir(), 0o755); err != nil {
 		return value
 	}
-	if err := os.WriteFile(target, data, 0o644); err != nil {
+	if err := os.WriteFile(target, data, 0o600); err != nil {
 		return value
 	}
 	return target
+}
+
+// isLegacyDefaultRcloneConfig 判断路径是否为旧版本默认的 rclone 配置文件位置。
+// 用户在设置里修改过的 rclone.conf 路径不在此列，避免覆盖用户的自定义。
+// @param path 待判断的配置路径
+// @return 是否为旧版本默认 rclone 配置路径
+func isLegacyDefaultRcloneConfig(path string) bool {
+	if !strings.EqualFold(filepath.Base(path), "rclone.conf") {
+		return false
+	}
+	if appdata := os.Getenv("APPDATA"); appdata != "" {
+		if samePath(path, filepath.Join(appdata, "rclone", "rclone.conf")) {
+			return true
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		if samePath(path, filepath.Join(home, "AppData", "Roaming", "rclone", "rclone.conf")) {
+			return true
+		}
+	}
+	return false
 }
 
 func legacySettingsPath() string {

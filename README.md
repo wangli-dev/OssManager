@@ -40,6 +40,7 @@
 ## 环境要求
 
 - Windows 10 / 11（64 位）
+- WebView2 Runtime（Windows 10/11 通常自带；缺失时程序启动会提示自动安装）
 - Go 1.26+
 - Node.js 18+（构建前端）
 - Wails CLI：`go install github.com/wailsapp/wails/v2/cmd/wails@v2.17.1`
@@ -75,13 +76,13 @@ wails build -m -skipbindings -tags cmount -platform windows/amd64 -o OssManager.
 OssManager.exe --autotest
 ```
 
-不使用界面，直接验证连接列表、浏览、策略读取、挂载与卸载，结果写入程序目录下的 `go.log`。
+不使用界面，直接验证连接列表、浏览、策略读取、挂载与卸载，结果写入数据目录下的 `logs\go.log`（默认 `%LOCALAPPDATA%\OssManager\logs\go.log`）。
 
 ## 配置
 
-设置固定保存在程序所在目录的 `settings.json`（与 exe 同目录），首次启动会尝试从旧版 `RcloneOssManager` 迁移配置路径；已有的 `rclone.conf` 会自动复制为程序目录下的 `ossManage.conf`。主要字段：
+设置、`ossManage.conf`、`vault.json` 与运行时目录默认保存在用户数据目录 `%LOCALAPPDATA%\OssManager`，exe 所在目录只保留程序本身。旧便携版放在 exe 同目录的数据会在升级后首次启动时自动迁入用户目录（保留较新的配置；用户修改过的连接配置与缓存目录路径直接沿用）；首次启动会自动创建空的 `ossManage.conf`。旧版默认的 `%APPDATA%\rclone\rclone.conf` 会自动复制为数据目录下的 `ossManage.conf`，用户自行指定的其它配置路径直接使用。主要字段：
 
-- `rcloneConfig`：连接配置文件路径（默认 `ossManage.conf`，与 exe 同目录）；文件默认加密保存，`vault.json` 保存本机凭据保护信息，请不要单独拷贝 `ossManage.conf` 到其他电脑
+- `rcloneConfig`：连接配置文件路径（默认 `%LOCALAPPDATA%\OssManager\ossManage.conf`）；文件默认加密保存，`vault.json` 保存本机凭据保护信息，请不要单独拷贝 `ossManage.conf` 到其他电脑
 - `fileManager`：打开目录使用的文件管理器，留空自动探测 Pulse / Directory Opus
 - 设置里的连接配置文件、文件管理器、缓存目录与默认下载目录都带「选择」按钮，可直接用系统对话框选取文件或文件夹
 - `theme`：`light` 或 `dark`
@@ -98,12 +99,12 @@ OssManager.exe --autotest
 - 运行日志：`logs\go.log` 与 `logs\rclone-lib.log` 超过 2MB / 5MB 时在启动阶段自动轮转为 `.1`，避免长期运行占用空间；轮转文件超过 7 天自动删除
 - 挂载日志：`logs\mount-rclone.log` 只记录实际的上传、删除、缓存变化与挂载事件；缓存空闲时每分钟的统计、每次挂载的一次性提示等已知无害的日志行不写入
 - 主窗口尺寸：保存在 `data\window.json`，启动时直接按上次的尺寸创建窗口；旧版本记在应用内存储里的尺寸在首次启动时自动迁移
-- 运行时文件：挂载记录、传输与下载记录、窗口尺寸等写入 `data\`；预览、拖拽与挂载缓存写入 `cache\`，其中预览缓存超过 7 天自动删除；日志写入 `logs\`。旧版本散落在程序目录的文件在升级后首次启动时自动归类
+- 运行时文件：挂载记录、传输与下载记录、窗口尺寸等写入 `data\`；预览、拖拽与挂载缓存写入 `cache\`，其中预览缓存超过 7 天自动删除；日志写入 `logs\`（均位于 `%LOCALAPPDATA%\OssManager` 下）。旧版本散落在数据目录或 exe 目录的文件在升级后首次启动时自动迁移归类
 - 凭据：首次启动会创建 `vault.json` 并把已有明文 `ossManage.conf` 转为加密格式；配置包导出时会解密连接配置，换机导入后在本机重新加密。启用主密码后，后台挂载服务需要先打开主界面解锁；忘记主密码只能删除 `vault.json` 后重新添加连接
 
 ## 分发方式
 
-当前按绿色便携版分发：单个 `OssManager.exe` 放在任意可写目录即可运行，设置、`ossManage.conf` 与 `vault.json` 写在该目录，日志、运行时记录与缓存分别放在 `logs`、`data`、`cache` 子目录。自动更新依赖替换同目录的 exe，因此不建议放进需要管理员权限的 `Program Files`。如需开始菜单快捷方式与卸载项，可后续再提供 Inno Setup 安装包，安装到用户目录（`%LOCALAPPDATA%\Programs`）即可与自动更新共存。
+单个 `OssManager.exe` 可放在任意目录运行（无需写权限），配置与运行数据默认写入 `%LOCALAPPDATA%\OssManager`：`settings.json`、`ossManage.conf`、`vault.json` 与 `logs`、`data`、`cache` 子目录。首次启动自动创建空 `ossManage.conf`；旧便携版放在 exe 同目录的数据会自动迁入用户目录，exe 所在目录保持干净。自动更新会替换原位置的 exe，建议放在用户可写目录。如需开始菜单快捷方式与卸载项，可后续再提供 Inno Setup 安装包。
 
 
 ## 目录结构
